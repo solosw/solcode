@@ -228,8 +228,8 @@ func TestMemoryOrganizerModelProbe(t *testing.T) {
 	}
 }
 
-// Disabling the organizer must not require any of the model fields to be set.
-func TestSettingsMemoryOrganizerDisabledByDefault(t *testing.T) {
+// The default enable switch is visible even before a backend is configured.
+func TestSettingsMemoryOrganizerEnabledByDefault(t *testing.T) {
 	cfg := config.Default()
 	cfg.WorkDir = t.TempDir()
 	cfg.Normalize()
@@ -241,7 +241,7 @@ func TestSettingsMemoryOrganizerDisabledByDefault(t *testing.T) {
 	if !ok {
 		t.Fatal("memory_organizer block missing from settings payload")
 	}
-	if got := org["enabled"]; got != false {
-		t.Fatalf("enabled = %#v, want false by default", got)
+	if got := org["enabled"]; got != true {
+		t.Fatalf("enabled = %#v, want true by default", got)
 	}
 }

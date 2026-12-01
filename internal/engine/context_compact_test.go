@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -115,6 +116,185 @@ func TestMandatoryCompressContinuesOriginalTask(t *testing.T) {
 				t.Fatal("stable tool/system prefix changed")
 			}
 		})
+	}
+}
+
+func TestCompressionNetProgressAndOlderFold(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		voluntary      bool
+		summaryRepeats int
+	}{
+		{"mandatory overhead", false, 1300},
+		{"mandatory small positive savings", false, 500},
+		{"voluntary", true, 1300},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			voluntary := tc.voluntary
+			reg := tool.NewRegistry()
+			reg.Register(tool.ContextTools(nil)...)
+			original := strings.Repeat("ARCHIVED_GIANT_EVIDENCE ", 20000)
+			history := []sdk.MessageParam{
+				sdk.NewUserMessage(sdk.NewTextBlock("Compacted project knowledge: " + strings.Repeat("protected knowledge ", 15000))),
+				sdk.NewAssistantMessage(sdk.NewTextBlock(original)),
+				sdk.NewUserMessage(sdk.NewTextBlock("old completed requirement")),
+				sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("recent evidence ", 1500))),
+			}
+			state := contextcompression.New()
+			if err := state.Sync(history); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := state.Compress(contextcompression.Request{Start: "m2", End: "m3", Summary: strings.Repeat("older folded evidence ", 10000)}); err != nil {
+				t.Fatal(err)
+			}
+			history, _ = state.Messages()
+			var firstTokens int64
+			commits := 0
+			builder := ContextBuilder{SystemPrompt: "stable system"}
+			client := &persistentClient{respond: func(index int, req cpanthropic.MessageRequest) (*sdk.Message, error) {
+				if index > 2 {
+					t.Fatal("mandatory compression loop")
+				}
+				if index == 0 {
+					firstTokens = builder.EstimateContextTokens(BuildRequest{Messages: req.Messages, Tools: reg.All()})
+					if !voluntary {
+						o := budgetSnapshot(t, req.Messages)
+						if o.RecommendedRange == nil || o.RecommendedRange.Start != "b1" {
+							t.Fatalf("recommended %+v", o)
+						}
+					}
+					return backgroundMessage(t, backgroundCall("tiny", "compress", map[string]any{"start": "m4", "end": "m4", "summary": strings.Repeat("recent summary ", tc.summaryRepeats), "revision": 1})), nil
+				}
+				texts := backgroundResultTexts(req.Messages, "tiny")
+				if len(texts) != 1 {
+					t.Fatal(texts)
+				}
+				if voluntary {
+					if req.ForceTool != "" || commits != 1 || !strings.Contains(texts[0], "request_saved_tokens") {
+						t.Fatal("small voluntary fold rejected", texts)
+					}
+					return backgroundMessage(t), nil
+				}
+				if index == 1 {
+					if !strings.Contains(texts[0], "insufficient net progress") || !strings.Contains(texts[0], "recommended_range") || commits != 0 {
+						t.Fatal("small mandatory fold committed", texts)
+					}
+					if tc.summaryRepeats == 500 {
+						_, savedText, _ := strings.Cut(texts[0], "saved=")
+						var saved int
+						if _, err := fmt.Sscanf(savedText, "%d;", &saved); err != nil || saved <= 0 {
+							t.Fatalf("fixture must save a positive but insufficient amount: %s", texts[0])
+						}
+					}
+					return backgroundMessage(t, backgroundCall("large", "compress", map[string]any{"start": "b1", "end": "m4", "summary": "Completed older investigation; current request remains active.", "revision": 1})), nil
+				}
+				if req.ForceTool != "" || commits != 1 {
+					t.Fatal("mandatory maintenance repeated instead of resuming")
+				}
+				texts = backgroundResultTexts(req.Messages, "large")
+				var receipt struct {
+					ActiveBefore int   `json:"active_before_tokens"`
+					ActiveAfter  int   `json:"active_after_tokens"`
+					Saved        int64 `json:"request_saved_tokens"`
+					Before       int64 `json:"request_before_tokens"`
+					After        int64 `json:"request_after_tokens"`
+				}
+				if len(texts) != 1 || json.Unmarshal([]byte(texts[0]), &receipt) != nil {
+					t.Fatal(texts)
+				}
+				actual := builder.EstimateContextTokens(BuildRequest{Messages: req.Messages, Tools: reg.All()})
+				if actual < 200000*10/100 {
+					t.Fatal("fixture must remain above trigger to exercise anti-loop suppression")
+				}
+				if receipt.Saved < forcedCompressionMinSavings(receipt.Before) || receipt.Before-receipt.After != receipt.Saved || receipt.ActiveAfter >= receipt.ActiveBefore || actual >= firstTokens {
+					t.Fatalf("no meaningful next-request reduction: %+v actual=%d active=%d first=%d receipt=%s", receipt, actual, contextcompression.Tokens(req.Messages), firstTokens, texts[0])
+				}
+				return backgroundMessage(t), nil
+			}}
+			budget := int64(200000)
+			if voluntary {
+				budget = 0
+			}
+			eng := NewEngine(Config{Client: client, Tools: reg, ModelName: "chat", SystemPrompt: "stable system", MaxContextTokens: budget, CompactionTriggerPercent: 10, Permissions: permission.NewService(permission.ModeBypass), MaxTurns: 3})
+			result := eng.RunWithHistory(t.Context(), RunRequest{AgentConfig: agent.AgentConfig{ID: "main", WorkDir: t.TempDir(), Prompt: "CURRENT request"}, Messages: history, Compression: state, Checkpoint: func(cp agent.Checkpoint) error {
+				if cp.Stage == "context_compress" {
+					commits++
+				}
+				if cp.Stage == "tool_result" {
+					texts := backgroundResultTexts(cp.Messages, "large")
+					if len(texts) == 1 {
+						var receipt struct {
+							After int `json:"active_after_tokens"`
+						}
+						if err := json.Unmarshal([]byte(texts[0]), &receipt); err != nil {
+							t.Fatal(err)
+						}
+						delta := receipt.After - contextcompression.Tokens(cp.Messages)
+						if delta < -8 || delta > 8 {
+							t.Fatalf("receipt omitted tool overhead: delta=%d", delta)
+						}
+					}
+				}
+				return nil
+			}})
+			if result.AgentResult.Error != "" {
+				t.Fatal(result.AgentResult.Error)
+			}
+			if commits != 1 || result.Compression.Revision != 2 {
+				t.Fatalf("commits=%d revision=%d", commits, result.Compression.Revision)
+			}
+			raw, _ := json.Marshal(result.Compression)
+			var loaded contextcompression.State
+			if err := json.Unmarshal(raw, &loaded); err != nil {
+				t.Fatal(err)
+			}
+			found, err := loaded.Search("ARCHIVED_GIANT_EVIDENCE", 0, 10)
+			if err != nil || found["total"].(int) == 0 {
+				t.Fatal("archive lost", err)
+			}
+			if !voluntary {
+				if err := loaded.Restore("b2", true, 0); err != nil {
+					t.Fatal(err)
+				}
+				restored, _ := loaded.Messages()
+				if len(restored) < 2 || contextcompression.Text(restored[1]) != contextcompression.Text(sdk.NewAssistantMessage(sdk.NewTextBlock(original))) {
+					t.Fatal("deep archive restore lost evidence")
+				}
+			}
+		})
+	}
+}
+
+func TestMandatoryCompressionSkipsLowBenefitAndWaitsForGrowth(t *testing.T) {
+	builder := ContextBuilder{SystemPrompt: strings.Repeat("fixed policy ", 20000)}
+	messages := []sdk.MessageParam{sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("old evidence ", 200))), sdk.NewUserMessage(sdk.NewTextBlock("current request"))}
+	req := BuildRequest{Messages: messages}
+	tokens := builder.EstimateContextTokens(req)
+	e := NewEngine(Config{MaxContextTokens: tokens * 100 / 90})
+	state := contextcompression.New()
+	if _, forced, err := e.prepareForcedCompression(state, messages, builder, req, false); err != nil || forced {
+		t.Fatalf("fixed-dominated low benefit forced=%v err=%v", forced, err)
+	}
+	messages[0] = sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("old evidence ", 6000)))
+	req.Messages = messages
+	tokens = builder.EstimateContextTokens(req)
+	e.config.MaxContextTokens = tokens * 100 / 90
+	state.Forced = contextcompression.ForcedState{Budget: int(e.config.MaxContextTokens), BaselineTokens: int(tokens)}
+	raw, _ := json.Marshal(state)
+	var loaded contextcompression.State
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	for _, explicit := range []bool{false, true} {
+		_, forced, err := e.prepareForcedCompression(&loaded, messages, builder, req, explicit)
+		if err != nil || forced != explicit {
+			t.Fatalf("post-compression explicit=%v forced=%v err=%v", explicit, forced, err)
+		}
+	}
+	messages = append(messages, sdk.NewUserMessage(sdk.NewTextBlock(strings.Repeat("new work ", 2000))))
+	req.Messages = messages
+	if _, forced, err := e.prepareForcedCompression(&loaded, messages, builder, req, false); err != nil || !forced {
+		t.Fatalf("growth did not rearm mandatory compression: forced=%v err=%v", forced, err)
 	}
 }
 

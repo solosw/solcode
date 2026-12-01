@@ -481,15 +481,14 @@ func TestPostSettingsDisablesFeatures(t *testing.T) {
 	}
 }
 
-func TestSettingsExposeLegacyComputerUseAsDisabled(t *testing.T) {
+func TestSettingsExposeComputerUseAsEnabledByDefault(t *testing.T) {
 	cfg := config.Default()
 	cfg.WorkDir = t.TempDir()
-	cfg.ComputerUse.Enabled = true
 	_, url, _ := settingsServer(t, cfg)
 	body := decodeSettings(t, url)
 	native, ok := body["computer_use"].(map[string]any)
-	if !ok || native["enabled"] != false {
-		t.Fatalf("legacy tool should be disabled in UI: %#v", body["computer_use"])
+	if !ok || native["enabled"] != true {
+		t.Fatalf("native tool should be enabled by default in UI: %#v", body["computer_use"])
 	}
 }
 

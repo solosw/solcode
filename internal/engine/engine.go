@@ -751,6 +751,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			}
 			staged.Revision++
 			staged.Nudge = contextcompression.NudgeState{}
+			staged.Forced = contextcompression.ForcedState{}
 			checkpointReq := runReq
 			checkpointReq.Compression = staged
 			if err := checkpointReq.saveCheckpoint("context_window", next, workingSet, runUsage, true); err != nil {
@@ -778,6 +779,8 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 				return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: err.Error(), NoRetry: true}, Messages: messages}
 			}
 		}
+		compressionBefore := buildReq
+		compressionBefore.Messages = append([]sdk.MessageParam(nil), messages...)
 		forceCompress := false
 		if contextEnabled && isMain && !windowTrimmed {
 			var compactErr error
@@ -1110,9 +1113,39 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 						}
 					}
 					if name == tool.CompressToolName {
+						before := requestBuilder.EstimateContextTokens(compressionBefore)
+						receipt := data.(map[string]any)
+						receipt["active_before_tokens"] = contextcompression.Tokens(compressionBefore.Messages)
+						receipt["request_before_tokens"] = before
+						receipt["estimates_include_tool_overhead"] = true
+						receipt["estimate_scope"] = "post_tool_result_before_runtime_updates"
 						preview := buildReq
-						preview.Messages = view
-						next.Nudge.Compressed(int(requestBuilder.EstimateContextTokens(preview)))
+						var after int64
+						// Include the retained summary call and this receipt, not just the fold.
+						for i := 0; i < 4; i++ {
+							encoded, _ := json.Marshal(receipt)
+							blocks := append(cpanthropic.ToolResultBlocks(results), sdk.NewToolResultBlock(use.ID, string(encoded), false))
+							preview.Messages = append(append([]sdk.MessageParam(nil), view...), sdk.NewUserMessage(blocks...))
+							after = requestBuilder.EstimateContextTokens(preview)
+							activeAfter := contextcompression.Tokens(preview.Messages)
+							receipt["active_after_tokens"] = activeAfter
+							receipt["active_saved_tokens"] = receipt["active_before_tokens"].(int) - activeAfter
+							receipt["request_after_tokens"] = after
+							receipt["request_saved_tokens"] = before - after
+						}
+						if forceCompress {
+							minimum := forcedCompressionMinSavings(before)
+							if runReq.CompactOnly {
+								minimum = 1
+							}
+							if before-after < minimum {
+								overview := compression.Overview(int(e.config.MaxContextTokens), 0)
+								recommended, _ := json.Marshal(overview.RecommendedRange)
+								return nil, fmt.Errorf("mandatory compress insufficient net progress: request before=%d after=%d saved=%d; need at least %d tokens including summary call and receipt; select a larger older range or shorten the summary; recommended_range=%s; history is preserved", before, after, before-after, minimum, recommended)
+							}
+							next.Forced = contextcompression.ForcedState{Budget: int(e.config.MaxContextTokens), BaselineTokens: int(after)}
+						}
+						next.Nudge.Compressed(int(after))
 					}
 					staged := runReq
 					staged.Compression = next

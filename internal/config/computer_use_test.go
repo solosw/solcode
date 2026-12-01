@@ -2,14 +2,14 @@ package config
 
 import "testing"
 
-func TestComputerUseRequiresNativeOptIn(t *testing.T) {
+func TestComputerUseNativeBackend(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		cfg  ComputerUseConfig
 		want bool
 	}{
 		{"default", ComputerUseConfig{}, false},
-		{"legacy enabled only", ComputerUseConfig{Enabled: true}, false},
+		{"enabled without backend", ComputerUseConfig{Enabled: true}, true},
 		{"legacy robotgo", ComputerUseConfig{Enabled: true, Backend: "robotgo"}, false},
 		{"native disabled", ComputerUseConfig{Backend: ComputerUseBackendNative}, false},
 		{"native enabled", ComputerUseConfig{Enabled: true, Backend: ComputerUseBackendNative}, true},

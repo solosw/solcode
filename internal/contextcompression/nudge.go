@@ -41,6 +41,13 @@ func (c NudgeConfig) Defaults() NudgeConfig {
 	return c
 }
 
+// ForcedState prevents maintenance from immediately repeating when the remaining
+// pressure comes from fixed/protected content. Growth or a budget change re-arms it.
+type ForcedState struct {
+	Budget         int `json:"budget,omitempty"`
+	BaselineTokens int `json:"baseline_tokens,omitempty"`
+}
+
 // NudgeState is session-local and checkpointed with the active view, so starting
 // a new user turn does not reset cooldown or accumulated growth.
 type NudgeState struct {

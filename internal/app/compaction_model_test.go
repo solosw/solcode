@@ -99,7 +99,7 @@ func newCompressionTestApp(t *testing.T, summary string, failure error) (*App, *
 }
 
 func TestExplicitCompactUsesToolAndPreservesArchive(t *testing.T) {
-	app, calls := newCompressionTestApp(t, testSessionHandoff(), nil)
+	app, calls := newCompressionTestApp(t, testSessionHandoff()+"\nContinue CURRENT_REQUEST.", nil)
 	writer := &recordingSummaryWriter{err: errors.New("must not use summary backend")}
 	app.summaryWriter = writer
 	app.Sessions = session.NewManager(session.NewFileStore(t.TempDir()), "main")
@@ -141,7 +141,7 @@ func TestExplicitCompressFailurePreservesSession(t *testing.T) {
 func TestExplicitCompressSkipsProtectedOnlyHistory(t *testing.T) {
 	app, calls := newCompressionTestApp(t, "unused", nil)
 	current := session.NewSession("main", t.TempDir(), "chat")
-	current.Append(sdk.NewUserMessage(sdk.NewTextBlock("CURRENT_REQUEST")), sdk.NewAssistantMessage(sdk.NewTextBlock("working")))
+	current.Append(sdk.NewUserMessage(sdk.NewTextBlock("CURRENT_REQUEST")))
 	changed, err := app.compactSession(t.Context(), current, true)
 	if err != nil || changed || *calls != 0 {
 		t.Fatalf("changed=%v calls=%d err=%v", changed, *calls, err)

@@ -11,9 +11,9 @@ import (
 	"github.com/solosw/solcode/internal/tool"
 )
 
-func TestComputerUseLegacyRegistrationIsDisabled(t *testing.T) {
+func TestComputerUseExplicitOptOutDisablesRegistration(t *testing.T) {
 	cfg := config.Default()
-	cfg.ComputerUse.Enabled = true
+	cfg.ComputerUse.Enabled = false
 	registry, skills, mcpRegistry, lsp, err := buildToolState(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -23,10 +23,10 @@ func TestComputerUseLegacyRegistrationIsDisabled(t *testing.T) {
 		defer lsp.Close()
 	}
 	if registry.Find(tool.ComputerUseToolName) != nil {
-		t.Fatal("old enabled-only configuration activated desktop tool")
+		t.Fatal("explicit opt-out activated desktop tool")
 	}
 	if _, ok := skills.Find("computer-use"); ok {
-		t.Fatal("disabled legacy tool still injected its skill")
+		t.Fatal("disabled tool still injected its skill")
 	}
 	// Also cover basic builtin registration: the old tool is never registered.
 	direct := tool.NewRegistry()
@@ -35,9 +35,8 @@ func TestComputerUseLegacyRegistrationIsDisabled(t *testing.T) {
 		t.Fatal("legacy registration bypassed migration gate")
 	}
 }
-func TestNativeComputerUseRegistrationDefersProcessAndKeepsGuardrail(t *testing.T) {
+func TestDefaultComputerUseRegistrationDefersProcessAndKeepsGuardrail(t *testing.T) {
 	cfg := config.Default()
-	cfg.ComputerUse = config.ComputerUseConfig{Enabled: true, Backend: config.ComputerUseBackendNative}
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

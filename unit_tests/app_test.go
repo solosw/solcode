@@ -59,7 +59,9 @@ func TestAppRegistersMCPToolsAfterInitialization(t *testing.T) {
 	if result.Text != "content" {
 		t.Fatalf("unexpected mcp result: %q", result.Text)
 	}
-	if len(application.SkillRegistry.All()) != 1 {
-		t.Fatalf("expected 1 loaded skill, got %d", len(application.SkillRegistry.All()))
+	for _, name := range []string{"verify", "computer-use"} {
+		if _, ok := application.SkillRegistry.Find(name); !ok {
+			t.Fatalf("expected skill %q to be loaded", name)
+		}
 	}
 }

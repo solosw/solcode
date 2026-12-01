@@ -10,6 +10,7 @@ import (
 func (s *State) Fork(messages []sdk.MessageParam) *State {
 	next := s.Clone()
 	next.Nudge = NudgeState{}
+	next.Forced = ForcedState{}
 	if err := next.Sync(messages); err != nil {
 		return next
 	}

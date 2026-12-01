@@ -93,11 +93,15 @@ func TestOrganizerEnabledRequiresModelPath(t *testing.T) {
 	}
 }
 
-func TestOrganizerDisabledByDefault(t *testing.T) {
+func TestOrganizerWaitsForCredentialsByDefault(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
 	cfg := Default()
+	if !cfg.Memory.Organizer.Enabled {
+		t.Fatal("organizer should be enabled by default")
+	}
 	cfg.Normalize()
 	if cfg.OrganizerEnabled() {
-		t.Fatal("organizer must be off by default")
+		t.Fatal("organizer must wait for configured credentials or a local model")
 	}
 }
 

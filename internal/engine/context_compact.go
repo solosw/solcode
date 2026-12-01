@@ -14,6 +14,10 @@ const forcedCompressionTimeout = 5 * time.Minute
 const forcedCompressionMaxTokens int64 = 8192
 const forcedCompressionSafetyTokens int64 = 1024
 
+func forcedCompressionMinSavings(tokens int64) int64 {
+	return max(1024, tokens/50)
+}
+
 // createForcedCompression preserves the chat transport (including streaming),
 // but bounds this maintenance request independently of the conversation lifetime.
 // Tool arguments are progress, never user-facing answer text or committed history.
@@ -83,8 +87,20 @@ func (e *Engine) prepareForcedCompression(state *contextcompression.State, messa
 		return messages, false, nil
 	}
 	tokens := int(builder.EstimateContextTokens(req))
+	minimum := forcedCompressionMinSavings(int64(tokens))
+	if !explicit {
+		if overview.RecommendedRange == nil || int64(overview.RecommendedRange.EstimatedSavings) < minimum {
+			return messages, false, nil
+		}
+		if state.Forced.Budget == int(e.config.MaxContextTokens) && state.Forced.BaselineTokens > 0 && tokens < state.Forced.BaselineTokens+int(minimum) {
+			return messages, false, nil
+		}
+	} else {
+		minimum = 1
+	}
 	text := contextReminder(overview, req.Model, "required", tokens)
 	text += "\nCompression is mandatory for this request. Call compress now using a current safe range and revision above. Write a complete summary yourself, preserving the active task, constraints, decisions, evidence, exact paths, verification and unfinished work. Do not call other tools or finish the task in this response. After the tool succeeds, continue the original task from the retained context; compression does not complete the user's request."
+	text += fmt.Sprintf("\nThe next request must save at least %d estimated tokens after including this reminder, the summary tool call and receipt. Prefer recommended_range (highest estimated benefit across the entire history, including older bN blocks), not merely the newest range. A smaller safe subset is allowed only if it meets that net target.", minimum)
 	withReminder := append(append([]sdk.MessageParam(nil), messages...), contextBudgetMessage(text))
 	req.Messages = withReminder
 	if e.config.MaxContextTokens > 0 && builder.EstimateContextTokens(req) >= e.config.MaxContextTokens {

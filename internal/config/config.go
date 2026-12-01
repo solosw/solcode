@@ -168,8 +168,7 @@ type Config struct {
 	// Image is an optional OpenAI-compatible Images API (generations + edits),
 	// configured independently from the chat provider.
 	Image ImageConfig `json:"image,omitempty"`
-	// ComputerUse opts into the embedded native desktop MCP runtime. Legacy
-	// enabled-only robotgo settings no longer activate desktop automation.
+	// ComputerUse enables the embedded native desktop MCP runtime by default.
 	ComputerUse ComputerUseConfig `json:"computer_use,omitempty"`
 	// CodeGraph runs the embedded semantic index automatically unless disabled.
 	CodeGraph CodeGraphConfig `json:"codegraph,omitempty"`
@@ -178,9 +177,11 @@ type Config struct {
 	// ORT only parses deprecated settings; all app-local inference uses GGUF.
 	ORT ORTConfig `json:"ort,omitempty"`
 
-	Provider   string           `json:"provider,omitempty"`
-	Providers  []ProviderConfig `json:"providers,omitempty"`
-	ToolSearch ToolSearchConfig `json:"tool_search,omitempty"`
+	legacyModels      []ModelConfig
+	embeddingVerified *embeddingVerification
+	Provider          string           `json:"provider,omitempty"`
+	Providers         []ProviderConfig `json:"providers,omitempty"`
+	ToolSearch        ToolSearchConfig `json:"tool_search,omitempty"`
 
 	// Client system instructions are scoped to the ACP lifecycle request,
 	// not user configuration. Override replaces only the authored core prompt.
@@ -227,7 +228,7 @@ type BatchPTCConfig struct {
 }
 
 // ComputerUseBackendNative selects the bundled native MCP runtime. The legacy
-// robotgo backend is no longer registered; old enabled-only settings stay off.
+// robotgo backend is no longer registered.
 const ComputerUseBackendNative = "open-computer-use"
 
 // CodeGraphConfig defaults to enabled. RuntimeDir is a development-only override
@@ -242,7 +243,7 @@ func (c Config) CodeGraphEnabled() bool {
 }
 
 type ComputerUseConfig struct {
-	Enabled bool   `json:"enabled,omitempty"`
+	Enabled bool   `json:"enabled"`
 	Backend string `json:"backend,omitempty"`
 	// Binary optionally overrides the embedded runtime (native executable path).
 	Binary string `json:"binary,omitempty"`
@@ -275,7 +276,10 @@ func SharedEmbeddingModelDir() string {
 // OpenAI-compatible /v1/embeddings endpoint. type=gguf uses llama.cpp with a
 // local EmbeddingGemma GGUF (legacy type=local is remapped to gguf).
 type EmbeddingConfig struct {
-	// Enabled turns on embeddings. Activation still depends on Type:
+	automatic  *automaticConfig[EmbeddingConfig]
+	enabledSet bool
+	// Enabled turns on embeddings; absent settings auto-enable verified API models.
+	// Explicit false skips startup verification. Activation still depends on Type:
 	// api needs a resolvable APIKey and model; gguf needs a GGUF path/model id.
 	Enabled bool `json:"enabled,omitempty"`
 	// Type selects the backend: "api" (OpenAI-compatible) or "gguf" (llama.cpp).
@@ -351,8 +355,9 @@ type JevConfig struct {
 }
 
 // ImageConfig configures the OpenAI-format image generation/edit endpoints.
-// Leave empty (or Enabled=false) to hide ImageGenerate / ImageEdit tools.
+// Empty settings allow catalog discovery; Enabled=false explicitly hides tools.
 type ImageConfig struct {
+	automatic *automaticConfig[ImageConfig]
 	// Enabled defaults to true when BaseURL and APIKey resolve; set false to disable.
 	Enabled *bool `json:"enabled,omitempty"`
 	// BaseURL is the API root, e.g. https://api.openai.com or a gateway origin.
@@ -466,10 +471,10 @@ const OrganizerRuntimeAPI = "api"
 // DefaultOrganizerRuntime is used when memory.organizer.runtime is empty.
 const DefaultOrganizerRuntime = OrganizerRuntimeYzma
 
-// OrganizerConfig selects local GGUF inference or an independent API endpoint.
-// Local mode never falls back to the network; API mode never inherits the chat
-// provider. API credentials and URL must be explicitly configured.
+// OrganizerConfig selects local GGUF inference or a remote API. When no backend
+// is configured, a credentialed provider is selected automatically.
 type OrganizerConfig struct {
+	automatic  *automaticConfig[OrganizerConfig]
 	BaseURL    string `json:"base_url,omitempty"`
 	BaseURLEnv string `json:"base_url_env,omitempty"`
 	APIKey     string `json:"api_key,omitempty"`
@@ -477,9 +482,8 @@ type OrganizerConfig struct {
 	APIFormat  string `json:"api_format,omitempty"`
 	// Model is an API model id, or a GGUF filename under ~/.solcode/models.
 	Model string `json:"model,omitempty"`
-	// Enabled turns the local organizer on. It is also the single source of
-	// truth for disabling the model-visible memory write tools.
-	Enabled bool `json:"enabled,omitempty"`
+	// Enabled defaults to true. Explicit false also disables memory write tools.
+	Enabled bool `json:"enabled"`
 	// Runtime selects "yzma" (default, local GGUF) or "api".
 	Runtime string `json:"runtime,omitempty"`
 	// ModelPath is derived from Model. Legacy paths migrate to filenames.
@@ -547,6 +551,7 @@ type ModelConfig struct {
 	// discovered models are runtime catalog entries, not local settings.
 	discovered          bool
 	remoteContextTokens int64
+	remoteMetadata      *catalogMetadata
 	// Nil uses compatibility defaults; an empty list disables effort selection.
 	SupportedEfforts []string                   `json:"supported_efforts"`
 	Name             string                     `json:"name"`
@@ -601,7 +606,9 @@ func Default() Config {
 			MaxEvents:        10000,
 			MaxDatabaseMB:    50,
 		},
+		ComputerUse: ComputerUseConfig{Enabled: true, Backend: ComputerUseBackendNative},
 		Memory: MemoryConfig{
+			Organizer:                OrganizerConfig{Enabled: true},
 			Enabled:                  true,
 			MaxRecentTurns:           20,
 			SummaryThresholdTokens:   60_000,
@@ -622,10 +629,15 @@ func Load(path string) (Config, error) {
 	return load(path, nil)
 }
 
-// LoadForStartup refreshes provider catalogs before resolving the active model.
-// Ordinary Load and Normalize remain local operations.
+// LoadForStartup refreshes catalogs, resolves the active model and verifies
+// automatic embedding candidates. Ordinary Load and Normalize remain local.
 func LoadForStartup(ctx context.Context, path string) (Config, error) {
-	return load(path, func(cfg *Config) { cfg.discoverProviderModels(ctx) })
+	cfg, err := load(path, func(cfg *Config) { cfg.discoverProviderModels(ctx) })
+	if err != nil {
+		return cfg, err
+	}
+	cfg.verifyAutomaticEmbedding(ctx)
+	return cfg, cfg.Normalize()
 }
 
 func load(path string, discover func(*Config)) (Config, error) {
@@ -752,11 +764,9 @@ func (cfg *Config) Normalize() error {
 	cfg.MCPServers = cloneMCPServers(cfg.MCP.Servers)
 
 	cfg.LSP = normalizeLSPConfig(cfg.LSP)
-	cfg.normalizeImage()
+	cfg.resetAutomaticServices()
 	cfg.normalizeORT()
 	cfg.normalizeJev()
-	cfg.normalizeEmbedding()
-	cfg.normalizeOrganizer()
 
 	cfg.normalizeSessionMemory()
 	ensureDefaultToolResultCompressHook(cfg)
@@ -782,6 +792,7 @@ func (cfg *Config) Normalize() error {
 
 	if len(cfg.Providers) == 0 {
 		applyEnvLegacy(cfg)
+		cfg.normalizeAutomaticServices()
 		return nil
 	}
 
@@ -825,6 +836,7 @@ func (cfg *Config) Normalize() error {
 	if cfg.MaxTokens <= 0 {
 		cfg.MaxTokens = 64_000
 	}
+	cfg.normalizeAutomaticServices()
 	cfg.FastModel = strings.TrimSpace(cfg.FastModel)
 	if cfg.FastModel == "" {
 		cfg.FastModel = cfg.resolveFastModelName(prov.Name)
@@ -1872,13 +1884,16 @@ func (cfg *Config) normalizeImage() {
 			img.BaseURL = v
 		}
 	}
-	// Optional conventional env fallbacks when fields are empty.
-	if strings.TrimSpace(img.APIKey) == "" {
+	// Ordinary chat environment variables are fallbacks for explicit image
+	// settings, not evidence that an unconfigured provider supports Images API.
+	configured := img.Model != "" || img.EditModel != "" || img.BaseURL != "" || img.BaseURLEnv != "" || img.APIKey != "" || img.APIKeyEnv != "" ||
+		(img.Enabled != nil && *img.Enabled) || strings.TrimSpace(os.Getenv("OPENAI_IMAGE_BASE_URL")) != ""
+	if configured && strings.TrimSpace(img.APIKey) == "" {
 		if v := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); v != "" {
 			img.APIKey = v
 		}
 	}
-	if strings.TrimSpace(img.BaseURL) == "" {
+	if configured && strings.TrimSpace(img.BaseURL) == "" {
 		if v := strings.TrimSpace(os.Getenv("OPENAI_IMAGE_BASE_URL")); v != "" {
 			img.BaseURL = v
 		} else if v := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")); v != "" {
@@ -1917,7 +1932,7 @@ func (c Config) ImageEnabled() bool {
 
 // ComputerUseEnabled reports whether desktop automation tools/skills register.
 func (c Config) ComputerUseEnabled() bool {
-	return c.ComputerUse.Enabled && c.ComputerUse.Backend == ComputerUseBackendNative
+	return c.ComputerUse.Enabled && (c.ComputerUse.Backend == "" || c.ComputerUse.Backend == ComputerUseBackendNative)
 }
 
 // normalizeEmbedding resolves configured embedding environment variables.
@@ -2021,11 +2036,7 @@ func embeddingConfigEmpty(e EmbeddingConfig) bool {
 		e.IdleUnloadSec == 0
 }
 
-// normalizeOrganizer cleans local memory-organizer settings.
-//
-// The organizer config never resolves env indirection into a remote endpoint:
-// unlike Jev/embedding it has no api mode at all, so there is nothing to fall
-// back to when the model is missing.
+// normalizeOrganizer resolves explicit API settings or the selected local runtime.
 func (cfg *Config) normalizeOrganizer() {
 	if cfg == nil {
 		return
@@ -2109,8 +2120,7 @@ func (c Config) OrganizerType() string {
 	}
 }
 
-// OrganizerEnabled reports whether the selected backend has explicit settings.
-// It never inherits credentials or a model from the active chat provider.
+// OrganizerEnabled reports whether the selected backend is configured.
 func (c Config) OrganizerEnabled() bool {
 	if !c.Memory.Organizer.Enabled {
 		return false

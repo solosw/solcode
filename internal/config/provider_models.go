@@ -42,6 +42,10 @@ func (cfg *Config) discoverProviderModels(ctx context.Context) {
 	defer client.CloseIdleConnections()
 	// Refresh every provider with bounded concurrency and a per-request timeout.
 	providers := append([]ProviderConfig(nil), cfg.Providers...)
+	legacy := len(providers) == 0
+	if legacy {
+		providers = []ProviderConfig{{APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, APIFormat: cfg.APIFormat}}
+	}
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	for i := range providers {
@@ -77,7 +81,11 @@ func (cfg *Config) discoverProviderModels(ctx context.Context) {
 		}(i)
 	}
 	wg.Wait()
-	cfg.Providers = providers
+	if legacy {
+		cfg.legacyModels = providers[0].Models
+	} else {
+		cfg.Providers = providers
+	}
 }
 
 func providerModelsEndpoint(baseURL, format string) (string, error) {
@@ -137,20 +145,24 @@ func fetchProviderModels(ctx context.Context, client *http.Client, provider Prov
 		return nil, fmt.Errorf("models request: HTTP %d", resp.StatusCode)
 	}
 	var catalog struct {
-		Data []struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&catalog); err != nil {
+		return nil, err
+	}
+	models := make([]ModelConfig, 0, len(catalog.Data))
+	for _, raw := range catalog.Data {
+		var m struct {
 			ID               string          `json:"id"`
 			DisplayName      string          `json:"display_name"`
 			MaxContextTokens json.RawMessage `json:"max_context_tokens"`
 			ContextLength    json.RawMessage `json:"context_length"`
 			ContextWindow    json.RawMessage `json:"context_window"`
 			MaxModelLen      json.RawMessage `json:"max_model_len"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&catalog); err != nil {
-		return nil, err
-	}
-	models := make([]ModelConfig, 0, len(catalog.Data))
-	for _, m := range catalog.Data {
+		}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
+		}
 		id := strings.TrimSpace(m.ID)
 		if id == "" {
 			continue
@@ -158,6 +170,7 @@ func fetchProviderModels(ctx context.Context, client *http.Client, provider Prov
 		models = append(models, ModelConfig{
 			Name: id, ID: id, DisplayName: m.DisplayName, Provider: provider.Name, discovered: true,
 			remoteContextTokens: catalogContextTokens(m.MaxContextTokens, m.ContextLength, m.ContextWindow, m.MaxModelLen),
+			remoteMetadata:      parseCatalogMetadata(raw, id),
 		})
 	}
 	return models, nil
@@ -176,7 +189,9 @@ func catalogContextTokens(fields ...json.RawMessage) int64 {
 func mergeProviderModels(provider string, local, remote []ModelConfig) []ModelConfig {
 	merged := append([]ModelConfig(nil), local...)
 	remoteLimits := make(map[string]int64, len(remote))
+	metadata := make(map[string]*catalogMetadata, len(remote))
 	for _, m := range remote {
+		metadata[m.ID] = m.remoteMetadata
 		if remoteLimits[m.ID] == 0 {
 			remoteLimits[m.ID] = m.remoteContextTokens
 		}
@@ -185,6 +200,7 @@ func mergeProviderModels(provider string, local, remote []ModelConfig) []ModelCo
 	for i := range merged {
 		m := &merged[i]
 		m.remoteContextTokens = remoteLimits[m.ID]
+		m.remoteMetadata = metadata[m.ID]
 		seen[m.Name], seen[m.ID] = true, true
 	}
 	for _, m := range remote {

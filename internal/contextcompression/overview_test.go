@@ -3,8 +3,41 @@ package contextcompression
 import (
 	sdk "github.com/anthropics/anthropic-sdk-go"
 	contextmessage "github.com/solosw/solcode/internal/message"
+	"strings"
 	"testing"
 )
+
+func TestOverviewRecommendsHighestBenefitBeyondBoundedLists(t *testing.T) {
+	s := New()
+	messages := []sdk.MessageParam{
+		sdk.NewUserMessage(sdk.NewTextBlock(strings.Repeat("small history ", 100))),
+		sdk.NewUserMessage(sdk.NewTextBlock(contextmessage.DynamicContextText("mode", "current mode"))),
+		sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("older large completed evidence ", 10000))),
+		sdk.NewUserMessage(sdk.NewTextBlock(contextmessage.DynamicContextText("skill", "current skill"))),
+		sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("newest small completed evidence ", 200))),
+		sdk.NewUserMessage(sdk.NewTextBlock("current request")),
+	}
+	if err := s.Sync(messages); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Compress(Request{Start: "m3", End: "m3", Summary: strings.Repeat("older folded evidence ", 3000)}); err != nil {
+		t.Fatal(err)
+	}
+	o := s.Overview(200000, 1)
+	if len(o.CompressibleRanges) != 1 || o.CompressibleRanges[0].Start != "m1" || o.RecommendedRange == nil || o.RecommendedRange.Start != "b1" || o.RecommendedRange.End != "b1" {
+		t.Fatalf("highest-benefit block missing outside chronological page: %+v", o)
+	}
+	if _, err := s.Compress(Request{Start: o.RecommendedRange.Start, End: o.RecommendedRange.End, Summary: "Completed older work.", Revision: &o.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore("b2", true, 0); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := s.Messages()
+	if Text(restored[2]) != Text(messages[2]) {
+		t.Fatal("original evidence changed")
+	}
+}
 
 func TestOverviewRangesCanBeCompressedDirectly(t *testing.T) {
 	s := New()

@@ -21,6 +21,7 @@ type Overview struct {
 	Blocks                  []map[string]any `json:"blocks"`
 	TotalCompressibleRanges int              `json:"total_compressible_ranges"`
 	TotalProtectedRanges    int              `json:"total_protected_ranges"`
+	RecommendedRange        *ContextRange    `json:"recommended_range,omitempty"`
 }
 
 // Overview describes the entire view even when the detailed status is paginated.
@@ -62,6 +63,11 @@ func (s *State) Overview(maxTokens, limit int) Overview {
 			out.CompressibleRanges = append(out.CompressibleRanges, r)
 			out.CompressibleTokens += r.Tokens
 			out.EstimatedSavings += r.EstimatedSavings
+			// Select before bounding the chronological lists. Ties favor older work.
+			if out.RecommendedRange == nil || r.EstimatedSavings > out.RecommendedRange.EstimatedSavings {
+				candidate := r
+				out.RecommendedRange = &candidate
+			}
 		}
 		a = b
 	}
