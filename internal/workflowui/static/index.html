@@ -357,16 +357,6 @@
               </label>
               <label class="settings-row settings-toggle-row">
                 <div class="settings-row-main">
-                  <strong>Memory judge</strong>
-                  <div class="settings-row-detail">
-                    Classifies memories with typed questions instead of parsing JSON
-                    out of a chat model.
-                  </div>
-                </div>
-                <input type="checkbox" id="set-jev-memory-judge" />
-              </label>
-              <label class="settings-row settings-toggle-row">
-                <div class="settings-row-main">
                   <strong>Safety guardrail</strong>
                   <div class="settings-row-detail">
                     Checks mutating tools for secrets, destructive commands,
@@ -434,18 +424,26 @@
               </label>
             </div>
 
-            <div id="embedding-local-fields" class="settings-grid hidden">
-              <label>Local directory (fixed)
-                <input id="set-embedding-dir" type="text" readonly />
-              </label>
-            </div>
           </section>
 
           <section id="settings-memory" class="settings-section">
             <div class="section-heading">
-              <div><div class="section-kicker">CONTEXT THAT LASTS</div><h2>Memory organizer</h2></div>
+              <div><div class="section-kicker">CONTEXT THAT LASTS</div><h2>Memory</h2></div>
               <span class="badge" id="memory-organizer-state"></span>
             </div>
+            <div class="settings-list">
+              <label class="settings-row settings-toggle-row">
+                <div class="settings-row-main"><strong>Enable memory</strong><div class="settings-row-detail">Remember working context, completed events and project knowledge.</div></div>
+                <input type="checkbox" id="set-memory-enabled" />
+              </label>
+            </div>
+            <div class="settings-grid">
+              <label class="span-2">Memory database path
+                <input id="set-memory-path" type="text" placeholder="Leave blank for the project default" />
+              </label>
+            </div>
+            <p class="settings-hint">Existing memory files are not imported or changed. Leave the path blank to use this project’s database.</p>
+            <h3>Memory organizer</h3>
             <p class="settings-hint">
               Generates /compact session summaries and extracts long-term memory using a local GGUF
               model or an independently configured API. API mode sends session content to

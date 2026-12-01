@@ -45,7 +45,6 @@ func TestSettingsPersistFeaturesThroughDisk(t *testing.T) {
 				"timeout_sec":          next.Jev.TimeoutSec,
 				"route_min_confidence": next.Jev.RouteMinConfidence,
 				"routing":              next.Jev.Routing,
-				"memory_judge":         next.Jev.MemoryJudge,
 				"guardrail":            next.Jev.Guardrail,
 			},
 			"ort": map[string]any{
@@ -53,6 +52,8 @@ func TestSettingsPersistFeaturesThroughDisk(t *testing.T) {
 				"cuda_device_id": next.ORT.CudaDeviceID,
 			},
 			"memory": map[string]any{
+				"enabled": next.Memory.Enabled,
+				"path":    next.Memory.Path,
 				"embedding": map[string]any{
 					"enabled":     next.Memory.Embedding.Enabled,
 					"type":        next.Memory.Embedding.Type,
@@ -61,7 +62,6 @@ func TestSettingsPersistFeaturesThroughDisk(t *testing.T) {
 					"api_key_env": next.Memory.Embedding.APIKeyEnv,
 					"model":       next.Memory.Embedding.Model,
 					"model_path":  next.Memory.Embedding.ModelPath,
-					"dir":         next.Memory.Embedding.Dir,
 					"timeout_sec": next.Memory.Embedding.TimeoutSec,
 					"dimensions":  next.Memory.Embedding.Dimensions,
 				},
@@ -97,10 +97,11 @@ func TestSettingsPersistFeaturesThroughDisk(t *testing.T) {
 		"jev_timeout_sec":          30,
 		"jev_route_min_confidence": 0.7,
 		"jev_routing":              true,
-		"jev_memory_judge":         true,
 		"jev_guardrail":            true,
 		"ort_gpu":                  true,
 		"ort_cuda_device_id":       1,
+		"memory_enabled":           true,
+		"memory_path":              filepath.Join(dir, "custom", "memory.db"),
 		"embedding_enabled":        true,
 		"embedding_type":           "api",
 		"embedding_api_key":        "emb_persisted",
@@ -161,7 +162,7 @@ func TestSettingsPersistFeaturesThroughDisk(t *testing.T) {
 	if !reloaded.JevEnabled() {
 		t.Fatalf("reloaded Jev should be active: %+v", reloaded.Jev)
 	}
-	if !reloaded.Jev.Routing || !reloaded.Jev.MemoryJudge || !reloaded.Jev.Guardrail {
+	if !reloaded.Jev.Routing || !reloaded.Jev.Guardrail {
 		t.Fatalf("reloaded jev subsystems = %+v", reloaded.Jev)
 	}
 	if reloaded.Jev.TimeoutSec != 30 || reloaded.Jev.RouteMinConfidence != 0.7 {
@@ -170,14 +171,26 @@ func TestSettingsPersistFeaturesThroughDisk(t *testing.T) {
 	if _, ok := persisted["ort"]; ok {
 		t.Fatal("obsolete ORT block persisted")
 	}
+	if !reloaded.Memory.Enabled || reloaded.Memory.Path != filepath.Join(dir, "custom", "memory.db") {
+		t.Fatalf("reloaded memory = %+v", reloaded.Memory)
+	}
+	get, err := http.Get(url + "/api/settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer get.Body.Close()
+	var view settingsResponse
+	if err := json.NewDecoder(get.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if !view.MemoryEnabled || view.MemoryPath != reloaded.Memory.Path {
+		t.Fatalf("memory settings view = enabled %v, path %q", view.MemoryEnabled, view.MemoryPath)
+	}
 	if !reloaded.EmbeddingEnabled() {
 		t.Fatalf("reloaded Embedding should be active: %+v", reloaded.Memory.Embedding)
 	}
 	if reloaded.Memory.Embedding.Model != "text-embedding-3-small" || reloaded.Memory.Embedding.APIKey != "emb_persisted" {
 		t.Fatalf("reloaded embedding = %+v", reloaded.Memory.Embedding)
-	}
-	if reloaded.Memory.Embedding.Dir != config.DefaultEmbeddingDir(reloaded.WorkDir) {
-		t.Fatalf("reloaded embedding dir = %q", reloaded.Memory.Embedding.Dir)
 	}
 	emb, ok := persisted["embedding"].(map[string]any)
 	if !ok {

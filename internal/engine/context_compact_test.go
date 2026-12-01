@@ -19,7 +19,7 @@ func TestMandatoryCompressContinuesOriginalTask(t *testing.T) {
 	for _, failure := range []string{"", "api", "checkpoint", "nonreducing", "ignored", "other tool", "stale once", "nil message", "truncated"} {
 		t.Run(failure, func(t *testing.T) {
 			reg := tool.NewRegistry()
-			reg.Register(tool.ContextTools(nil, nil)...)
+			reg.Register(tool.ContextTools(nil)...)
 			evidence := strings.Repeat("ARCHIVED_EXACT_EVIDENCE ", 5000) + "END_EXACT_EVIDENCE"
 			history := []sdk.MessageParam{sdk.NewUserMessage(sdk.NewTextBlock("stable prefix")), sdk.NewAssistantMessage(sdk.NewTextBlock(evidence)), sdk.NewUserMessage(sdk.NewTextBlock("previous task")), sdk.NewAssistantMessage(sdk.NewTextBlock("previous task done"))}
 			committed, resumed, forced := false, false, 0

@@ -124,7 +124,7 @@ func SearchCapabilities(registry *Registry, skills *skill.Registry, input json.R
 				if candidate.Name() == ToolSearchToolName {
 					continue
 				}
-				if candidate.Name() == SubagentToolName || candidate.Name() == WriteSessionMemoryToolName {
+				if candidate.Name() == SubagentToolName {
 					// Subagent is an internal helper, not a model-facing tool.
 					continue
 				}

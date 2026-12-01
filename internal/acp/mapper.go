@@ -458,6 +458,7 @@ func availableCommands() []AvailableCommand {
 		{Name: "effort", Description: "Select thinking effort"},
 		{Name: "sessions", Description: "List or switch saved sessions"},
 		{Name: "compact", Description: "Compact the current session now"},
+		{Name: "memory", Description: "Save an explicitly confirmed reusable procedure", Input: &AvailableCommandInput{Hint: "save-procedure <text>"}},
 		{Name: "checkpoints", Description: "List code checkpoints for the current session"},
 		{Name: "checkpoint-name", Description: "Label a checkpoint", Input: &AvailableCommandInput{Hint: "name [turn]"}},
 		{Name: "rewind", Description: "Restore workspace files to a previous turn (code only)", Input: &AvailableCommandInput{Hint: "turn | name"}},

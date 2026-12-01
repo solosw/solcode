@@ -6,7 +6,7 @@ A terminal-based coding agent powered by Claude (Anthropic API) that can read, w
 
 - **Interactive TUI** — Rich terminal UI built with [Bubble Tea](https://github.com/charmbracelet/bubbletea), with streaming text, inline diff rendering, syntax highlighting, timestamps, thinking indicators, and permission dialogs.
 - **@ file attachments** — Type `@` to autocomplete and attach files from the working directory. Text files are inlined into the prompt; images are converted to multimodal image blocks for the model.
-- **Persistent sessions** — Reload saved conversation history with its original message timestamps. Project-scoped runtime state is stored outside the source tree under `~/.solcode/projects/<safe-project-path>/` (sessions, memories, todos, and knowledge graph).
+- **Persistent sessions** — Reload saved conversation history with its original message timestamps. Project-scoped runtime state is stored outside the source tree under `~/.solcode/projects/<safe-project-path>/` (sessions, Gomemory database, todos, and knowledge graph).
 - **Batch mode** — Run one-shot prompts non-interactively via `-prompt`.
 - **ACP (Agent Client Protocol)** — Speak JSON-RPC over stdio with `solcode --acp` (or `solcode acp`) so editors like Zed can drive the same agent loop as the TUI. Supports streaming updates, permissions, cancel, session modes/load, tool-call diffs, ACP `plan` updates from `TodoWrite`, capability-gated client `fs/read_text_file` / `fs/write_text_file`, [standard subagent session updates](docs/acp-subagents.md), and [client-owned terminals](docs/acp-terminals.md) when `terminal: true` is negotiated.
 - **Multi-model support** — Configure multiple LLM providers and models, switch at runtime with `/model` (current provider only) and `/provider`, or add them directly from their dialogs.
@@ -14,7 +14,7 @@ A terminal-based coding agent powered by Claude (Anthropic API) that can read, w
 - **Embedded CodeGraph** — Releases bundle the lightweight native CodeGraph-Rust v0.55.2 executable, with no Node/Python runtime. Projects index automatically in the background and stay updated through the upstream shared daemon and watcher; the core `CodeGraph` tool queries symbols, call paths and refactoring impact. No external MCP setup required. Indexes live in `~/.solcode/projects/<project-id>/codegraph/`, outside the source tree; older project-local indexes are left untouched; see [runtime and build details](docs/codegraph-runtime.md).
 - **20+ built-in tools** — Bash / Task (long-running calls automatically yield to the background with completion notifications), ImageGenerate / ImageEdit (optional OpenAI-format Images API, separately configurable), ComputerUse (optional embedded open-computer-use native runtime; off by default), Edit, Write, View (text and images), Grep, Glob, LS, Diff, Fetch, WebSearch, LSP, MCP, TodoWrite, WriteMemory, search_context, AskUser, Task (orchestrates internal Subagent workers), and more.
 - **Checkpoints & rewind** — Before any file-mutating tool runs, solcode snapshots the file's turn-start contents. During a Bash call it instead compares before/after SHA-256 workdir fingerprints (capped at 2000 files / 1 MiB each, skipping `.git`, `node_modules`, binaries, and hidden paths) and captures whatever changed. `/rewind` then restores workspace files to the start of a past turn — **code only**; conversation history is untouched. Checkpoints may be labeled with `/checkpoint-name` and listed with `/checkpoints`.
-- **Two memory layers** — `WriteMemory(source="memory")` / `search_context(source="memory")` persist and retrieve durable facts that stay true across sessions (preferences, project rules, verified commands). `WriteMemory(source="session_memory")` / `search_context(source="session_memory")` keep this project's chronological session log in `<project>/.solcode/solcode.md`, where each entry records the checkpoint turn, the files changed, the timestamp, and the session id.
+- **Two memory paths** — Project rules, habits, and preferences form a stable system-prompt snapshot. Relevant session/reference memories are refreshed as IDs and short summaries at model-call boundaries; the AI chooses whether to read full text with `search_context(source="memory", id="<ID>")`. Ranked project, semantic, and procedural retrieval can follow bounded SQLite graph paths; context includes relation paths by memory ID, not full linked records. Both use a project-scoped Gomemory SQLite database. Previous memory stores are not read or migrated.
 - **MCP (Model Context Protocol)** — Connect to external MCP servers over stdio or HTTP.
 - **Custom skills** — Define reusable skill files loaded from configurable directories. When `computer_use.enabled` is true, solcode also loads a bundled `computer-use` skill that teaches the screenshot → act → verify loop.
 - **Computer Use (optional)** — Opt-in desktop GUI automation (`ComputerUse` tool + bundled skill). Explicitly select the `open-computer-use` backend; releases embed its checksum-pinned native runtime without CGO. The tool is **not** core: discover it via `/computer-use` / Skill or ToolSearch.
@@ -289,7 +289,6 @@ before writing new questions.
     "timeout_sec": 20,
     "route_min_confidence": 0.6,
     "routing": true,
-    "memory_judge": true,
     "guardrail": true
   }
 }
@@ -310,7 +309,6 @@ one is set, and leaving the field blank keeps the existing key.
 | Toggle | Effect |
 |---|---|
 | `routing` | When lexical tool/skill matching finds nothing, asks Jev which capability the request describes and enables the winners. Also registers the bundled workflow skills and picks one per prompt. |
-| `memory_judge` | Classifies memories (kind / scope / tier / durability) with typed questions instead of asking a chat model to emit and then parse JSON. |
 | `guardrail` | Advisory pre-action check on mutating tools (`Bash`, `Write`, `Edit`, `MultiEdit`, `MultiWrite`, `ComputerUse`) for secrets, destructive actions, exfiltration, and privilege escalation. |
 
 **Bundled workflow skills (Jev mode only)**
@@ -356,14 +354,22 @@ These skills are **not** registered without Jev routing, and `skills.disabled` /
   yes/no question about each candidate, because a request can need several
   tools at once and a Choice would return a single winner.
 
+### Project and retrieval memory
+
+Gomemory provides two separate paths:
+
+- **Project memory** contains user-established rules, habits, and preferences. Write them with `WriteMemory` using `scope="project"` and `kind="rule"`, `"habit"`, or `"preference"`. The runtime injects a complete, stably ordered, deduplicated snapshot at the end of the system prompt. It is shared only within that project, independent of cross-session retrieval consent. Updates take effect on the next user turn; a running turn keeps its snapshot. Unchanged memory produces unchanged prompt text, allowing provider prompt-cache reuse.
+- **Retrieval memory** contains session working context, completed events, semantic facts, and explicitly confirmed procedures. `kind="fact"` or `"event"` remains retrieval-only; `scope="session"` stays private to the session. Before each model call, the runtime searches using the latest user input and recent assistant/tool activity. It appends only relevant memory IDs and short summaries as dynamic context, not the full stored bodies and not changes to the system prompt. It does not search on every streamed token. The AI decides whether to fetch a full body with `search_context(source="memory", id="<ID>")` or perform a query search. Other-session retrieval remains authorization-gated; IDs do not bypass project or session isolation.
+
+Procedures require explicit user confirmation through `/memory save-procedure <text>`. Secrets, raw code, diffs, logs, and transient todos should not be saved as durable memory. Memory uses a new project-scoped `gomemory/memory.db` (overridable with `memory.path`); old stores are not read, migrated, or deleted. Embeddings are optional; text retrieval does not require Ollama or an embedding model.
+
 ### Memory organizer (optional)
 
-> **Status: wired into compaction.** When enabled, compact triggers an async
-> organizer run (session recall → `.solcode/solcode.md`, archival
-> candidates → durable memories), hides `WriteMemory`,
-> keeps `Read*` tools, and runs lifecycle consolidation. Opt-in new sessions
-> can bootstrap core + archival memory into the first prompt (Letta-style).
-> Quality depends on the configured local or API model.
+> When enabled, completed turns and compaction trigger an asynchronous
+> organizer run. Summaries enter the Gomemory episodic layer; durable facts enter
+> the semantic layer. `WriteMemory` is hidden while the organizer owns extraction.
+> Cross-session recall still requires the session's authorization. Procedures
+> require explicit user confirmation. Quality depends on the configured model.
 
 A configurable model that summarizes finished sessions and extracts durable
 memory. The default `runtime="yzma"` runs a **local GGUF** in-process through
@@ -470,7 +476,7 @@ Env override: YZMA_LIB for the library directory. Model files always resolve und
 - The UI automatically selects Metal on macOS and CUDA on Windows/Linux.
   No CPU/GPU selector or automatic CPU retry is available.
 - The organizer validates its own output: candidates with an unknown kind or
-  tier, or containing secrets, are discarded rather than kept.
+  containing secrets are discarded rather than kept.
 
 ### Local Jev GGUF (GPU only)
 
@@ -1067,10 +1073,8 @@ Set `background_tasks.enabled` to `false` to retain foreground-only execution.
 | `LSP` | Core read-only language intelligence: definition, references, hover, and symbols (see [LSP](#lsp-language-server-protocol)) |
 | `mcp` | Invoke MCP server tools |
 | `todo_write` | Manage structured task lists |
-| `write_memory` | Save a durable fact that should be true in every future session |
-| `read_memory` | Look up durable facts saved by earlier sessions |
-| `write_session_memory` | Append this session's log entry to `.solcode/solcode.md` |
-| `read_session_memory` | Fuzzy-search or list recent session memories |
+| `WriteMemory` | Save durable semantic knowledge in Gomemory |
+| `search_context` | Search current context and authorized Gomemory records |
 | `ask_user` | Ask user questions in interactive dialogs |
 | `task` | Spawn sub-agents for independent work |
 | `skill` | Load and execute custom skills |
@@ -1156,16 +1160,20 @@ solcode snapshots workspace files so you can restore code to an earlier turn.
 
 ## Memory
 
-Two memory layers exist, and they are not interchangeable:
+Memory uses [Gomemory](https://github.com/solosw/gomemory) with four distinct layers:
 
-| Layer | Tools | Purpose | Storage |
-|-------|-------|---------|---------|
-| Durable facts | `WriteMemory` / `search_context(source="memory")` | Preferences, project rules, verified commands, settled decisions — knowledge that should hold in every future session | Global memory store; relevant entries are injected automatically. Requires `memory.enabled` |
-| Session log | `WriteMemory(source="session_memory")` / `search_context(source="session_memory")` | The chronological record of what a session did, decided, and left unfinished | `<project>/.solcode/solcode.md` |
+| Layer | Purpose | Write policy |
+|-------|---------|--------------|
+| Working | Short-lived context for the current session | Maintained by the runtime; isolated by session |
+| Episodic | Completed turns, outcomes, and session summaries | Recorded after completed work |
+| Semantic | Durable facts, preferences, constraints, and verified project knowledge | `WriteMemory` or organizer extraction |
+| Procedural | Reusable workflows | Explicit user confirmation required |
 
-Pick by intent: "what happened in this session" → session memory; "a fact worth knowing in every future session" → `WriteMemory`. Most sessions write one session memory and zero to three `WriteMemory` entries.
+`search_context(source="memory")` searches authorized records; `source="context"` searches original messages and compression summaries. Omitting `source` searches available sources. Project memory from other sessions requires the current session's cross-session consent. Working memory stays session-scoped.
 
-`WriteMemory` is the shared write entry point. Set `source="memory"` (default) for durable facts, or `source="session_memory"` for the session log. Both use `memory` for text, `tags` for retrieval keywords, and optional `importance`. `kind`, `scope`, and `reason` apply only to durable facts; `scope="session"` does not select the session log. Session log writes remain available when durable memory is disabled. For session log entries, the runtime appends the checkpoint turn, the files changed this session, the timestamp, and the session id. `search_context(source="session_memory")` fuzzy-searches by keyword, or returns the most recent entries when called without a query. The same tool searches durable memory with `source="memory"` and original context/compression summaries with `source="context"`; omitting `source` searches all available sources. The old `ReadMemory`, `ReadSessionMemory`, and `WriteSessionMemory` names remain executable for compatibility but are hidden from model discovery.
+`memory.enabled` controls persistence and recall. `memory.path` selects the SQLite file; its default is `~/.solcode/projects/<safe-project-path>/gomemory/memory.db`, or `~/.solcode/gomemory/memory.db` without a project. Relative paths resolve against the working directory. Text retrieval works without Ollama or an embedding model; embeddings and the organizer are optional.
+
+This is a fresh memory store. Previous `memories/` files and `.solcode/solcode.md` entries are not read, migrated, or deleted. The old `memory.dir`, M1–M5 TTL and retrieval settings, and promotion settings no longer apply.
 
 ## Dynamic context scheduling
 
@@ -1246,12 +1254,11 @@ solcode/
 │   ├── logging/               # Structured logging
 │   ├── lsp/                   # Language Server Protocol client
 │   ├── mcp/                   # Model Context Protocol clients (stdio/HTTP)
-│   ├── memory/                # Cross-session memory & summarization
+│   ├── memory/                # Memory extraction and content preparation
 │   ├── message/               # Message type definitions
 │   ├── permission/            # Tool authorization service
 │   ├── pubsub/                # Internal pub/sub messaging
 │   ├── checkpoint/           # Turn-scoped file snapshots (code-only rewind)
-│   ├── sessionmemory/        # Session log written to .solcode/solcode.md
 │   ├── session/               # Session persistence & compaction
 │   ├── skill/                 # Custom skill loader
 │   ├── tokenest/              # Token estimation utilities

@@ -144,8 +144,8 @@ func applyWorkDirOverride(cfg *config.Config, workDir string) {
 	if cfg.Session.Dir == config.DefaultSessionDir(previousWorkDir) {
 		cfg.Session.Dir = config.DefaultSessionDir(cfg.WorkDir)
 	}
-	if cfg.Memory.Dir == config.DefaultMemoryDir(previousWorkDir) {
-		cfg.Memory.Dir = config.DefaultMemoryDir(cfg.WorkDir)
+	if cfg.Memory.Path == config.DefaultMemoryPath(previousWorkDir) {
+		cfg.Memory.Path = config.DefaultMemoryPath(cfg.WorkDir)
 	}
 }
 
@@ -547,6 +547,12 @@ func runInteractive(cfg config.Config, configPath string, timeout time.Duration,
 	model.SetContextLimitFn(func() int64 { return cfg.MaxContextTokens })
 	model.SetSlashCommandHandler(func(command, args string) string {
 		switch command {
+		case "memory":
+			message, err := application.HandleMemoryCommand(context.Background(), currentSession(), cfg.WorkDir, args)
+			if err != nil {
+				return "Memory command failed: " + err.Error()
+			}
+			return message
 		case "sessions":
 			return handleSessionsCommand(&cfg, application)
 		case "workflows":
@@ -898,12 +904,13 @@ func runInteractive(cfg config.Config, configPath string, timeout time.Duration,
 						"timeout_sec":          next.Jev.TimeoutSec,
 						"route_min_confidence": next.Jev.RouteMinConfidence,
 						"routing":              next.Jev.Routing,
-						"memory_judge":         next.Jev.MemoryJudge,
 						"guardrail":            next.Jev.Guardrail,
 					},
 					// Written as a nested object so unrelated memory keys a
 					// future version may add survive the merge.
 					"memory": map[string]any{
+						"enabled": next.Memory.Enabled,
+						"path":    next.Memory.Path,
 						"organizer": map[string]any{
 							"enabled":           next.Memory.Organizer.Enabled,
 							"runtime":           next.Memory.Organizer.Runtime,
@@ -929,7 +936,6 @@ func runInteractive(cfg config.Config, configPath string, timeout time.Duration,
 							"model":           next.Memory.Embedding.Model,
 							"context_size":    next.Memory.Embedding.ContextSize,
 							"idle_unload_sec": next.Memory.Embedding.IdleUnloadSec,
-							"dir":             next.Memory.Embedding.Dir,
 							"timeout_sec":     next.Memory.Embedding.TimeoutSec,
 							"dimensions":      next.Memory.Embedding.Dimensions,
 						},

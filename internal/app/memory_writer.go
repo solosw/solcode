@@ -2,23 +2,45 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
-	"github.com/solosw/solcode/internal/memory"
+	gomemory "github.com/solosw/gomemory"
+	memorymodel "github.com/solosw/solcode/internal/memory"
 	"github.com/solosw/solcode/internal/session"
 	"github.com/solosw/solcode/internal/tool"
 )
 
-// WriteMemory implements tool.MemoryWriter so the model can decide, mid-task,
-// that something is worth remembering across sessions. Each WriteMemory call
-// is stored as its own entry (duplicates allowed) and tagged with the current
-// checkpoint turn when one is open.
 func (a *App) WriteMemory(ctx context.Context, req tool.MemoryWriteRequest) (tool.MemoryWriteResult, error) {
-	if a == nil || a.MemoryManager == nil || !a.Config.Memory.Enabled {
+	if a == nil || a.memory == nil || !a.Config.Memory.Enabled {
 		return tool.MemoryWriteResult{}, fmt.Errorf("memory is not enabled")
 	}
-
+	kind := gomemory.Kind(strings.ToLower(strings.TrimSpace(req.Kind)))
+	if kind == "" {
+		kind = gomemory.KindFact
+	}
+	projectKind := string(kind)
+	switch kind {
+	case gomemory.KindFact, gomemory.KindPreference, gomemory.KindEvent:
+	case "rule", "habit":
+		kind = gomemory.KindFact
+	default:
+		return tool.MemoryWriteResult{}, fmt.Errorf("invalid memory kind %q: expected fact, preference, rule, habit, or event", kind)
+	}
+	scopeName := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scopeName == "" {
+		scopeName = "project"
+	}
+	if scopeName != "session" && scopeName != "project" {
+		return tool.MemoryWriteResult{}, fmt.Errorf("invalid memory scope %q: expected session or project", scopeName)
+	}
+	if memorymodel.LooksSensitive(req.Text) {
+		return tool.MemoryWriteResult{Reason: "sensitive content was not stored"}, nil
+	}
 	sessionID := strings.TrimSpace(req.SessionID)
 	if sessionID == "" {
 		sessionID = a.Config.Session.DefaultSession
@@ -27,193 +49,168 @@ func (a *App) WriteMemory(ctx context.Context, req tool.MemoryWriteRequest) (too
 	if workDir == "" {
 		workDir = a.Config.WorkDir
 	}
-	turn, _ := a.checkpointTurnAndFiles(sessionID, workDir)
-
-	outcome, err := a.MemoryManager.RememberDirect(ctx, memory.DirectInput{
-		Text:            req.Text,
-		Kind:            memory.Kind(req.Kind),
-		Scope:           memory.Scope(req.Scope),
-		Tier:            memoryTierForWrite(req.Kind),
-		Tags:            req.Tags,
-		Importance:      req.Importance,
-		Reason:          req.Reason,
-		SourceSessionID: sessionID,
-		SourceTurn:      turn,
-		AllowDuplicate:  true,
-	})
+	layer := semanticLayer
+	if scopeName == "session" {
+		layer = workingLayer
+	} else if projectKind == "preference" || projectKind == "rule" || projectKind == "habit" {
+		layer = projectLayer
+	} else if kind == gomemory.KindEvent {
+		layer = episodicLayer
+	}
+	tags, _ := json.Marshal(req.Tags)
+	meta, _ := json.Marshal(map[string]any{"reason": req.Reason, "importance": req.Importance})
+	attributes := map[string]json.RawMessage{"tags": tags, "solcode": meta}
+	if layer == projectLayer {
+		attributes["project_kind"], _ = json.Marshal(projectKind)
+	}
+	item, err := a.memory.remember(ctx, layer, a.memory.scope(workDir, sessionID, layer), kind, req.Text, attributes, []gomemory.SourceRef{{ID: sessionID, Role: "session"}})
 	if err != nil {
 		return tool.MemoryWriteResult{}, err
 	}
-
-	result := tool.MemoryWriteResult{
-		Stored: outcome.Stored,
-		Merged: outcome.Merged,
-		Reason: outcome.Reason,
-	}
-	if outcome.Stored {
-		result.ID = outcome.Item.ID
-		result.Text = outcome.Item.Text
-		result.Tier = string(outcome.Item.Tier)
-		result.Kind = string(outcome.Item.Kind)
-		result.Scope = string(outcome.Item.Scope)
-		result.Turn = outcome.Item.SourceTurn
-	}
-	return result, nil
+	return tool.MemoryWriteResult{ID: item.Ref.ID, Text: item.Content, Tier: layer, Kind: projectKind, Scope: scopeName, Stored: true}, nil
 }
 
-// ReadMemory implements tool.MemoryReader so the model can look up what was
-// remembered earlier instead of re-deriving it. Cross-session entries stay
-// hidden when this session declined cross-session memory.
-//
-// Empty query returns the current belief set (one active item per topic) plus
-// recent archival hits, so the model sees a "settled view" without knowing
-// topic keys.
+// saveProcedure is reached only by the local user command, never a model tool.
+func (a *App) saveProcedure(ctx context.Context, workDir, sessionID, text string) (tool.MemoryWriteResult, error) {
+	if a == nil || a.memory == nil || !a.Config.Memory.Enabled {
+		return tool.MemoryWriteResult{}, fmt.Errorf("memory is not enabled")
+	}
+	if memorymodel.LooksSensitive(text) {
+		return tool.MemoryWriteResult{Reason: "sensitive content was not stored"}, nil
+	}
+	if strings.TrimSpace(workDir) == "" {
+		workDir = a.Config.WorkDir
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = a.Config.Session.DefaultSession
+	}
+	item, err := a.memory.remember(ctx, proceduralLayer, a.memory.scope(workDir, sessionID, proceduralLayer), gomemory.KindProcedure, text, nil, []gomemory.SourceRef{{ID: sessionID, Role: "user_confirmed"}})
+	if err != nil {
+		return tool.MemoryWriteResult{}, err
+	}
+	return tool.MemoryWriteResult{ID: item.Ref.ID, Text: item.Content, Tier: proceduralLayer, Kind: string(item.Kind), Scope: "project", Stored: true}, nil
+}
+
 func (a *App) ReadMemory(ctx context.Context, req tool.MemoryReadRequest) (tool.MemoryReadResult, error) {
-	if a == nil || a.MemoryManager == nil || !a.Config.Memory.Enabled {
+	if a == nil || a.memory == nil || !a.Config.Memory.Enabled {
 		return tool.MemoryReadResult{}, fmt.Errorf("memory is not enabled")
 	}
-
+	scopeName := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scopeName != "" && scopeName != "session" && scopeName != "project" {
+		return tool.MemoryReadResult{}, fmt.Errorf("invalid memory scope %q: expected session or project", scopeName)
+	}
 	sessionID := strings.TrimSpace(req.SessionID)
 	if sessionID == "" {
 		sessionID = a.Config.Session.DefaultSession
 	}
-	allowCrossSession := a.sessionAllowsCrossSessionMemoryByID(ctx, sessionID)
-
-	result := tool.MemoryReadResult{CrossSessionAllowed: allowCrossSession}
-	visible := func(item memory.Item) bool {
-		otherSession := item.SourceSessionID != "" && item.SourceSessionID != sessionID
-		return !(otherSession && (!allowCrossSession || item.Tier == memory.TierWorking))
+	workDir := strings.TrimSpace(req.WorkDir)
+	if workDir == "" {
+		workDir = a.Config.WorkDir
 	}
-
-	// Belief view: empty query or explicit "beliefs"/"current beliefs".
-	q := strings.ToLower(strings.TrimSpace(req.Query))
-	wantBeliefs := q == "" || q == "beliefs" || q == "current beliefs" || strings.HasPrefix(q, "topic:")
-	if wantBeliefs {
-		beliefs, err := a.MemoryManager.CurrentBeliefs(ctx, req.Limit)
-		if err != nil {
-			return tool.MemoryReadResult{}, err
-		}
-		if strings.HasPrefix(q, "topic:") {
-			topic := strings.TrimSpace(req.Query[len("topic:"):])
-			hist, herr := a.MemoryManager.TopicHistory(ctx, topic)
-			if herr != nil {
-				return tool.MemoryReadResult{}, herr
-			}
-			if hist.Active != nil && visible(*hist.Active) && memoryMatchesKindScope(*hist.Active, req.Kind, req.Scope) {
-				result.Beliefs = append(result.Beliefs, fmt.Sprintf("[%s] %s", hist.Topic, hist.Active.Text))
-			}
-			for _, item := range hist.Items {
-				if !visible(item) || !memoryMatchesKindScope(item, req.Kind, req.Scope) {
-					continue
-				}
-				if len(result.Entries) >= req.Limit {
-					break
-				}
-				result.Entries = append(result.Entries, tool.MemoryEntry{
-					Text:         item.Text,
-					Tier:         string(item.Tier),
-					Kind:         string(item.Kind),
-					Scope:        string(item.Scope),
-					Tags:         append([]string(nil), item.Tags...),
-					Topic:        item.Topic,
-					OtherSession: item.SourceSessionID != "" && item.SourceSessionID != sessionID,
-				})
-			}
-			if len(result.Entries) == 0 && len(result.Beliefs) == 0 {
-				result.Note = "No memory history for that topic."
-			}
-			return result, nil
-		}
-		for _, b := range beliefs {
-			if !visible(b.Item) || !memoryMatchesKindScope(b.Item, req.Kind, req.Scope) {
+	allowCross := a.sessionAllowsCrossSessionMemoryInWorkDir(ctx, sessionID, workDir)
+	result := tool.MemoryReadResult{CrossSessionAllowed: allowCross}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 8
+	}
+	if limit > 25 {
+		limit = 25
+	}
+	layers := []string{projectLayer, workingLayer, semanticLayer, episodicLayer, proceduralLayer}
+	if scopeName == "session" {
+		layers = []string{workingLayer}
+	} else if scopeName == "project" {
+		layers = []string{projectLayer, semanticLayer, episodicLayer, proceduralLayer}
+	}
+	for _, layer := range layers {
+		scope := a.memory.scope(workDir, sessionID, layer)
+		var items []gomemory.Memory
+		if id := strings.TrimSpace(req.ID); id != "" {
+			ref := gomemory.MemoryRef{Partition: gomemory.Partition{Scope: scope, Layer: layer}, ID: id}
+			item, err := a.memory.store.Get(ctx, ref)
+			if errors.Is(err, gomemory.ErrNotFound) {
 				continue
 			}
-			line := strings.TrimSpace(b.Item.Text)
-			if line == "" {
+			if err != nil {
+				return tool.MemoryReadResult{}, err
+			}
+			if item.Ref != ref || !item.VisibleAt(time.Now()) || (layer != projectLayer && !allowCross && itemHasForeignSource(item, sessionID)) {
 				continue
 			}
-			prefix := b.Topic
-			if prefix != "" {
-				line = "[" + prefix + "] " + line
+			items = []gomemory.Memory{item}
+		} else {
+			var err error
+			items, err = a.memory.recallAuthorized(ctx, layer, scope, req.Query, limit, sessionID, allowCross || layer == workingLayer || layer == projectLayer)
+			if err != nil {
+				return tool.MemoryReadResult{}, err
 			}
-			result.Beliefs = append(result.Beliefs, line)
 		}
-	}
-
-	// Over-fetch so kind/scope filtering still fills the requested limit.
-	fetchLimit := req.Limit
-	if req.Kind != "" || req.Scope != "" {
-		fetchLimit = req.Limit * 4
-	}
-	if fetchLimit <= 0 {
-		fetchLimit = 8
-	}
-	items, err := a.MemoryManager.Retrieve(ctx, req.Query, sessionID, allowCrossSession, fetchLimit)
-	if err != nil {
-		return tool.MemoryReadResult{}, err
-	}
-
-	filteredOut := 0
-	for _, item := range items {
-		if !memoryMatchesKindScope(item, req.Kind, req.Scope) {
-			filteredOut++
-			continue
+		for _, item := range items {
+			kind := string(item.Kind)
+			if layer == projectLayer {
+				_ = json.Unmarshal(item.Attributes["project_kind"], &kind)
+			}
+			if req.Kind != "" && kind != req.Kind {
+				continue
+			}
+			var tags []string
+			_ = json.Unmarshal(item.Attributes["tags"], &tags)
+			result.Entries = append(result.Entries, tool.MemoryEntry{ID: item.Ref.ID, Text: item.Content, Tier: layer, Kind: kind, Scope: item.Ref.Partition.Scope.OwnerType, Tags: tags, OtherSession: itemHasForeignSource(item, sessionID)})
+			if len(result.Entries) >= limit {
+				break
+			}
 		}
-		if len(result.Entries) >= req.Limit {
+		if len(result.Entries) >= limit {
 			break
 		}
-		result.Entries = append(result.Entries, tool.MemoryEntry{
-			Text:         item.Text,
-			Tier:         string(item.Tier),
-			Kind:         string(item.Kind),
-			Scope:        string(item.Scope),
-			Tags:         append([]string(nil), item.Tags...),
-			Topic:        item.Topic,
-			OtherSession: item.SourceSessionID != "" && item.SourceSessionID != sessionID,
-		})
 	}
-	// Kind/scope filters that remove every hit should still explain themselves,
-	// even when an empty-query belief pass also found nothing after filtering.
-	if len(result.Entries) == 0 && filteredOut > 0 {
-		result.Note = "Entries existed but none matched the kind/scope filter; retry without it."
-		result.Beliefs = nil
+	if len(result.Entries) == 0 {
+		result.Note = "No matching memories."
 	}
 	return result, nil
 }
 
-func memoryMatchesKindScope(item memory.Item, kind, scope string) bool {
-	if kind != "" && string(item.Kind) != kind {
-		return false
+func itemHasForeignSource(item gomemory.Memory, sessionID string) bool {
+	if sessionID == "" || len(item.Sources) == 0 {
+		return true
 	}
-	if scope != "" && string(item.Scope) != scope {
-		return false
+	for _, source := range item.Sources {
+		owner := source.ID
+		switch source.Role {
+		case "session", "user_confirmed", "compaction":
+		case "completed_turn", "completed_session":
+			split := strings.LastIndexByte(owner, ':')
+			if split < 1 {
+				return true
+			}
+			if _, err := strconv.Atoi(owner[split+1:]); err != nil {
+				return true
+			}
+			owner = owner[:split]
+		default:
+			return true
+		}
+		if owner != sessionID {
+			return true
+		}
 	}
-	return true
+	return false
 }
 
-// sessionAllowsCrossSessionMemoryByID resolves the stored opt-in flag for a
-// session id. Unknown or unreadable sessions are treated as opted out.
 func (a *App) sessionAllowsCrossSessionMemoryByID(ctx context.Context, sessionID string) bool {
+	if a == nil {
+		return false
+	}
+	return a.sessionAllowsCrossSessionMemoryInWorkDir(ctx, sessionID, a.Config.WorkDir)
+}
+
+func (a *App) sessionAllowsCrossSessionMemoryInWorkDir(ctx context.Context, sessionID, workDir string) bool {
 	if a == nil || a.Sessions == nil || strings.TrimSpace(sessionID) == "" {
 		return false
 	}
-	current, err := a.Sessions.LoadOrCreate(ctx, session.SessionID(sessionID), a.Config.WorkDir, a.Config.Model)
+	current, err := a.Sessions.LoadOrCreate(ctx, session.SessionID(sessionID), workDir, a.Config.Model)
 	if err != nil {
 		return false
 	}
 	return sessionAllowsCrossSessionMemory(current)
-}
-
-// memoryTierForWrite picks a starting tier from the declared kind: durable
-// knowledge lands in M4, procedural workflows in M5, and task notes stay in M3
-// so lifecycle decay can retire them.
-func memoryTierForWrite(kind string) memory.Tier {
-	switch memory.Kind(strings.ToLower(strings.TrimSpace(kind))) {
-	case memory.KindWorkflow:
-		return memory.TierProcedural
-	case memory.KindTask:
-		return memory.TierShortTerm
-	default:
-		return memory.TierLongTerm
-	}
 }

@@ -39,16 +39,10 @@ importance ::= "<importance>" number "</importance>"
 candidates ::= "<candidate_memories>" ws candidate-list? ws "</candidate_memories>"
 
 candidate-list ::= candidate (ws candidate){0,5}
-candidate ::= "<candidate>" ws kind ws scope ws tier ws confidence ws text-field ws tags ws reason ws status ws supersedes ws "</candidate>"
+candidate ::= "<candidate>" ws kind ws confidence ws text-field ws tags ws reason ws evidence ws "</candidate>"
 
 kind ::= "<kind>" kind-value "</kind>"
-kind-value ::= "fact" | "preference" | "constraint" | "task" | "workflow"
-
-scope ::= "<scope>" scope-value "</scope>"
-scope-value ::= "session" | "project" | "global"
-
-tier ::= "<suggested_tier>" tier-value "</suggested_tier>"
-tier-value ::= "M1" | "M2" | "M3" | "M4" | "M5"
+kind-value ::= "fact" | "preference" | "rule" | "habit" | "event"
 
 confidence ::= "<confidence>" number "</confidence>"
 text-field ::= "<canonical_text>" body-text "</canonical_text>"
@@ -56,10 +50,7 @@ tags ::= "<tags>" ws tag-list? ws "</tags>"
 tag-list ::= tag (ws tag){0,7}
 tag ::= "<t>" short-text "</t>"
 reason ::= "<reason>" reason-text "</reason>"
-status ::= ( "<status>" status-value? "</status>" ws )?
-status-value ::= "active" | "superseded" | "expired" | "contradicted"
-supersedes ::= ( "<supersedes>" supersedes-text? "</supersedes>" ws )?
-supersedes-text ::= text-char{0,80}
+evidence ::= "<user_evidence>" reason-text "</user_evidence>"
 
 # 0..1 only: no leading digit other than 0, and 1 may only be followed by ".0".
 number ::= "0" | "1" | "0." fraction-digits | "1.0"

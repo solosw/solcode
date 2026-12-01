@@ -80,7 +80,6 @@
     setJevTimeout: document.getElementById("set-jev-timeout"),
     setJevConfidence: document.getElementById("set-jev-confidence"),
     setJevRouting: document.getElementById("set-jev-routing"),
-    setJevMemoryJudge: document.getElementById("set-jev-memory-judge"),
     setJevGuardrail: document.getElementById("set-jev-guardrail"),
     jevApiFields: document.getElementById("jev-api-fields"),
     jevLocalFields: document.getElementById("jev-local-fields"),
@@ -92,12 +91,12 @@
     setEmbeddingModel: document.getElementById("set-embedding-model"),
     setEmbeddingApiKey: document.getElementById("set-embedding-api-key"),
     setEmbeddingApiKeyEnv: document.getElementById("set-embedding-api-key-env"),
-    setEmbeddingDir: document.getElementById("set-embedding-dir"),
     setEmbeddingTimeout: document.getElementById("set-embedding-timeout"),
     setEmbeddingDimensions: document.getElementById("set-embedding-dimensions"),
     embeddingApiFields: document.getElementById("embedding-api-fields"),
-    embeddingLocalFields: document.getElementById("embedding-local-fields"),
 
+    setMemoryEnabled: document.getElementById("set-memory-enabled"),
+    setMemoryPath: document.getElementById("set-memory-path"),
     memoryOrganizerState: document.getElementById("memory-organizer-state"),
     setMemoryOrganizerEnabled: document.getElementById("set-memory-organizer-enabled"),
     setMemoryOrganizerRuntime: document.getElementById("set-memory-organizer-runtime"),
@@ -900,6 +899,8 @@
   }
 
   function syncFeatureSettings(d) {
+    d.memory_enabled = Boolean(el.setMemoryEnabled.checked);
+    d.memory_path = el.setMemoryPath.value.trim();
     d.bypass_subagents_enabled = Boolean(el.setBypassSubagents.checked);
     d.tool_search_enabled = Boolean(el.setToolSearch.checked);
     d.subagent_model = el.setSubagentModel.value.trim();
@@ -913,7 +914,6 @@
     jev.timeout_sec = numberInput(el.setJevTimeout.value, jev.timeout_sec);
     jev.route_min_confidence = floatInput(el.setJevConfidence.value, jev.route_min_confidence);
     jev.routing = Boolean(el.setJevRouting.checked);
-    jev.memory_judge = Boolean(el.setJevMemoryJudge.checked);
     jev.guardrail = Boolean(el.setJevGuardrail.checked);
     // The key is write-only: an empty field means "keep what is stored", so it
     // is only included in the payload when the user actually typed something.
@@ -936,10 +936,6 @@
     emb.api_key_env = el.setEmbeddingApiKeyEnv.value.trim();
     emb.timeout_sec = numberInput(el.setEmbeddingTimeout.value, emb.timeout_sec);
     emb.dimensions = numberInput(el.setEmbeddingDimensions.value, emb.dimensions);
-    // Dir is fixed server-side; keep whatever GET returned for display.
-    if (!emb.dir) {
-      emb.dir = el.setEmbeddingDir.value.trim();
-    }
     const embKey = el.setEmbeddingApiKey.value.trim();
     if (embKey) {
       emb.api_key = embKey;
@@ -987,7 +983,6 @@
     const local = ["local", "gguf"].includes(String(type || "api").toLowerCase());
     el.setEmbeddingModel.placeholder = local ? "embeddinggemma-2-BF16.gguf" : "text-embedding-3-small";
     el.embeddingApiFields.classList.toggle("hidden", local);
-    el.embeddingLocalFields.classList.toggle("hidden", !local);
   }
 
   function floatInput(value, fallback) {
@@ -1104,7 +1099,6 @@
     el.setJevTimeout.value = jev.timeout_sec ?? 20;
     el.setJevConfidence.value = jev.route_min_confidence ?? 0.6;
     el.setJevRouting.checked = Boolean(jev.routing);
-    el.setJevMemoryJudge.checked = Boolean(jev.memory_judge);
     el.setJevGuardrail.checked = Boolean(jev.guardrail);
     // Never echo a stored key back into the page.
     el.setJevApiKey.value = "";
@@ -1123,7 +1117,6 @@
     el.setEmbeddingBaseUrl.value = emb.base_url || "";
     el.setEmbeddingModel.value = emb.model || "";
     el.setEmbeddingApiKeyEnv.value = emb.api_key_env || "";
-    el.setEmbeddingDir.value = emb.dir || "";
     el.setEmbeddingTimeout.value = emb.timeout_sec ?? 30;
     el.setEmbeddingDimensions.value = emb.dimensions ?? 0;
     el.setEmbeddingApiKey.value = "";
@@ -1135,6 +1128,8 @@
     el.embeddingState.textContent = embLabel;
     el.embeddingState.className = "badge" + (embLabel === "active" || embLabel === "local" ? " ok" : "");
 
+    el.setMemoryEnabled.checked = Boolean(d.memory_enabled);
+    el.setMemoryPath.value = d.memory_path || "";
     const org = d.memory_organizer || {};
     el.setMemoryOrganizerEnabled.checked = Boolean(org.enabled);
     el.setMemoryOrganizerRuntime.value = org.runtime === "api" ? "api" : "yzma";
@@ -1382,7 +1377,6 @@
       jev_timeout_sec: d.jev?.timeout_sec ?? 20,
       jev_route_min_confidence: d.jev?.route_min_confidence ?? 0.6,
       jev_routing: Boolean(d.jev?.routing),
-      jev_memory_judge: Boolean(d.jev?.memory_judge),
       jev_guardrail: Boolean(d.jev?.guardrail),
       embedding_enabled: Boolean(d.embedding?.enabled),
       embedding_type: d.embedding?.type || "api",
@@ -1391,6 +1385,8 @@
       embedding_model: d.embedding?.model || "",
       embedding_timeout_sec: d.embedding?.timeout_sec ?? 30,
       embedding_dimensions: d.embedding?.dimensions ?? 0,
+      memory_enabled: Boolean(d.memory_enabled),
+      memory_path: d.memory_path || "",
       memory_organizer_enabled: Boolean(d.memory_organizer?.enabled),
       memory_organizer_runtime: d.memory_organizer?.runtime || "yzma",
       memory_organizer_base_url: d.memory_organizer?.base_url || "",
@@ -1674,11 +1670,12 @@
       el.setJevType,
       el.setJevApiKey,
       el.setJevRouting,
-      el.setJevMemoryJudge,
       el.setJevGuardrail,
       el.setEmbeddingEnabled,
       el.setEmbeddingType,
       el.setEmbeddingApiKey,
+      el.setMemoryEnabled,
+      el.setMemoryPath,
       el.setMemoryOrganizerEnabled,
       el.setMemoryOrganizerRuntime,
       el.setMemoryOrganizerApiFormat,

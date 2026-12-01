@@ -19,94 +19,24 @@ type tracedToolCall struct {
 	Body string
 }
 
-func extractToolTraceMemories(input ExtractionInput) []MemoryJudgement {
-	transcript := strings.TrimSpace(input.CompactedTranscript)
-	if transcript == "" {
-		transcript = strings.TrimSpace(input.Transcript)
-	}
+// ToolTraceFacts derives file changes and validation commands from a transcript.
+func ToolTraceFacts(transcript string) []string {
+	transcript = strings.TrimSpace(transcript)
 	if transcript == "" {
 		return nil
 	}
 	calls := tracedToolCalls(transcript)
-	tools := toolNames(calls)
-	if len(tools) == 0 {
-		tools = uniqueMatches(toolUsePattern, transcript)
+	out := []string{}
+	if modifications := fileModificationSummaries(calls); len(modifications) > 0 {
+		out = append(out, "Compacted session file modifications: "+strings.Join(limitStrings(modifications, 12), "; ")+".")
+	} else if paths := uniqueMatches(filePathPattern, transcript); len(paths) > 0 {
+		out = append(out, "Compacted session touched files/paths without clear edit action: "+strings.Join(limitStrings(paths, 16), ", ")+".")
 	}
-	commands := uniqueMatches(commandPattern, transcript)
-	modifications := fileModificationSummaries(calls)
-	paths := uniqueMatches(filePathPattern, transcript)
-
-	judgements := make([]MemoryJudgement, 0, 4)
-	if len(modifications) > 0 {
-		judgements = append(judgements, MemoryJudgement{
-			ShouldStore:   true,
-			Kind:          KindTask,
-			Scope:         ScopeProject,
-			SuggestedTier: TierShortTerm,
-			Confidence:    0.9,
-			CanonicalText: "Compacted session file modifications: " + strings.Join(limitStrings(modifications, 12), "; ") + ".",
-			Tags:          []string{"code-change", "files", "modifications", "compaction"},
-			Reason:        "deterministic extraction of per-file modifications from compacted tool calls",
-		})
+	if validation := validationCommands(uniqueMatches(commandPattern, transcript)); len(validation) > 0 {
+		out = append(out, "Compacted session validation/build commands run: "+strings.Join(limitStrings(validation, 8), "; ")+".")
 	}
-	if len(paths) > 0 && len(modifications) == 0 {
-		judgements = append(judgements, MemoryJudgement{
-			ShouldStore:   true,
-			Kind:          KindTask,
-			Scope:         ScopeProject,
-			SuggestedTier: TierShortTerm,
-			Confidence:    0.8,
-			CanonicalText: "Compacted session touched files/paths without clear edit action: " + strings.Join(limitStrings(paths, 16), ", ") + ".",
-			Tags:          []string{"code-change", "files", "compaction"},
-			Reason:        "deterministic extraction of file path parameters from compacted transcript",
-		})
-	}
-	validation := validationCommands(commands)
-	if len(validation) > 0 {
-		judgements = append(judgements, MemoryJudgement{
-			ShouldStore:   true,
-			Kind:          KindTask,
-			Scope:         ScopeProject,
-			SuggestedTier: TierShortTerm,
-			Confidence:    0.85,
-			CanonicalText: "Compacted session validation/build commands run: " + strings.Join(limitStrings(validation, 8), "; ") + ".",
-			Tags:          []string{"validation", "build", "compaction"},
-			Reason:        "deterministic extraction of validation commands from compacted transcript",
-		})
-	}
-	if len(tools) > 0 {
-		judgements = append(judgements, MemoryJudgement{
-			ShouldStore:   true,
-			Kind:          KindTask,
-			Scope:         ScopeSession,
-			SuggestedTier: TierWorking,
-			Confidence:    0.65,
-			CanonicalText: "Compacted session tools used: " + strings.Join(limitStrings(tools, 16), ", ") + ".",
-			Tags:          []string{"tool-usage", "compaction"},
-			Reason:        "low-priority deterministic extraction of tool names; file modification memories carry the durable trace",
-		})
-	}
-	return judgements
-}
-
-// ToolTraceFacts returns short deterministic bullets (edits, validation
-// commands, tools used) extracted from a transcript. Used to ground the local
-// organizer without another LLM pass.
-func ToolTraceFacts(transcript string) []string {
-	judgements := extractToolTraceMemories(ExtractionInput{
-		Transcript:          transcript,
-		CompactedTranscript: transcript,
-	})
-	if len(judgements) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(judgements))
-	for _, j := range judgements {
-		text := strings.TrimSpace(j.CanonicalText)
-		if text == "" {
-			continue
-		}
-		out = append(out, text)
+	if tools := toolNames(calls); len(tools) > 0 {
+		out = append(out, "Compacted session tools used: "+strings.Join(limitStrings(tools, 16), ", ")+".")
 	}
 	return out
 }

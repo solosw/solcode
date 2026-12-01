@@ -78,7 +78,7 @@ func newCompressionTestApp(t *testing.T, summary string, failure error) (*App, *
 	cfg.MaxContextTokens = 200000
 	calls := 0
 	reg := tool.NewRegistry()
-	reg.Register(tool.ContextTools(nil, nil)...)
+	reg.Register(tool.ContextTools(nil)...)
 	client := compressionClientFunc(func(_ context.Context, r cpanthropic.MessageRequest) (*sdk.Message, error) {
 		calls++
 		if r.ForceTool != "compress" || r.Stream || r.Thinking {

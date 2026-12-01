@@ -42,7 +42,7 @@ func budgetSnapshot(t *testing.T, messages []sdk.MessageParam) contextcompressio
 
 func TestReminderCompressesWithoutStatusRoundTrip(t *testing.T) {
 	reg := tool.NewRegistry()
-	reg.Register(tool.ContextTools(nil, nil)...)
+	reg.Register(tool.ContextTools(nil)...)
 	history := []sdk.MessageParam{
 		sdk.NewUserMessage(sdk.NewTextBlock("stable prefix")),
 		sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("completed evidence ", 20_000))),

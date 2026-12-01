@@ -282,7 +282,7 @@ func ptcBuiltin(child Tool) bool {
 		return false
 	}
 	switch child.Name() {
-	case BatchToolName, SubagentToolName, ReadMemoryToolName, ReadObservationToolName, ReadSessionMemoryToolName, WriteSessionMemoryToolName:
+	case BatchToolName, SubagentToolName, ReadMemoryToolName, ReadObservationToolName:
 		return false
 	}
 	return true

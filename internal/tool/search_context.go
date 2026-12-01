@@ -8,36 +8,35 @@ import (
 	"github.com/solosw/solcode/internal/contextcompression"
 )
 
-// searchContextTool unifies reversible context, archival memory and session recall.
+// searchContextTool unifies reversible context and authorized memory recall.
 // Readers retain responsibility for their existing session/consent boundaries.
 type searchContextTool struct {
 	BaseTool
-	memory  MemoryReader
-	session SessionMemoryReader
+	memory MemoryReader
 }
 
-func NewSearchContextTool(memory MemoryReader, session SessionMemoryReader) Tool {
-	return &searchContextTool{memory: memory, session: session}
+func NewSearchContextTool(memory MemoryReader) Tool {
+	return &searchContextTool{memory: memory}
 }
 
 func (t *searchContextTool) Name() string { return SearchContextToolName }
 func (t *searchContextTool) Description() string {
 	return `Search prior work through one entry point. source defaults to all available sources:
 - context: literal case-insensitive search of this run's original messages and compression summaries. Stable mN/bN references can be read with decompress; offset paginates these matches. No unrelated parent or sibling history is accessible.
-- memory: durable facts, preferences, project rules and verified commands saved with WriteMemory or the organizer. Cross-session entries require this session's existing opt-in and are tagged other-session. Optional kind/scope filters apply only to this source.
-- session_memory: fuzzy search of this project's chronological log in .solcode/solcode.md, scoped to the current session id, with newest first when query is empty.
-Use a query before re-deriving a build command, project convention or earlier decision, and before saving duplicate memory. An empty query returns current beliefs and recent stored memories; context search is skipped because it needs a query. Limit is per source (defaults: context 10, memory 8, session_memory 5; caps: 50/25/25). Results identify each source and report unavailable or failed sources independently. Memory is a note from past work, not ground truth: trust the code when they conflict.`
+- memory: durable facts, preferences, project rules and verified commands saved with WriteMemory or the organizer. Cross-session entries require this session's existing opt-in and are tagged other-session. Pass id from a memory hint to read its full body. Optional kind/scope filters apply only to this source.
+Use a query before re-deriving a build command, project convention or earlier decision, and before saving duplicate memory. An empty query returns current beliefs and recent stored memories; context search is skipped because it needs a query. Limit is per source (defaults: context 10, memory 8; caps: 50/25). Results identify each source and report unavailable or failed sources independently. Memory is a note from past work, not ground truth: trust the code when they conflict.`
 }
 func (t *searchContextTool) InputSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
+			"id":     map[string]any{"type": "string", "description": "Exact Gomemory ID to read in full. Applies only to memory; selects memory when source is omitted."},
 			"query":  map[string]any{"type": "string", "description": "Search text. Empty returns beliefs/recent memories; required for source=context."},
-			"source": map[string]any{"type": "string", "enum": []string{"all", "context", "memory", "session_memory"}, "description": "Source to search (default all)."},
-			"kind":   map[string]any{"type": "string", "enum": writeMemoryKinds, "description": "Optional archival-memory kind filter; applies only to memory results."},
+			"source": map[string]any{"type": "string", "enum": []string{"all", "context", "memory"}, "description": "Source to search (default all)."},
+			"kind":   map[string]any{"type": "string", "enum": readMemoryKinds, "description": "Optional archival-memory kind filter; applies only to memory results."},
 			"scope":  map[string]any{"type": "string", "enum": writeMemoryScopes, "description": "Optional archival-memory scope filter; applies only to memory results."},
 			"offset": map[string]any{"type": "integer", "minimum": 0, "description": "Pagination offset for context matches only. Use source=context to continue that page."},
-			"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum results per source; memory/session_memory are capped at 25."},
+			"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum results per source; memory is capped at 25."},
 		},
 		"additionalProperties": false,
 	}
@@ -49,6 +48,7 @@ func (t *searchContextTool) IsConcurrencySafe(json.RawMessage) bool { return fal
 
 func (t *searchContextTool) Invoke(ctx context.Context, u *UseContext, input json.RawMessage) (*ContentBlock, error) {
 	var p struct {
+		ID     string `json:"id"`
 		Query  string `json:"query"`
 		Source string `json:"source"`
 		Kind   string `json:"kind"`
@@ -61,11 +61,20 @@ func (t *searchContextTool) Invoke(ctx context.Context, u *UseContext, input jso
 			return ErrorResult("invalid parameters: " + err.Error()), nil
 		}
 	}
-	source, err := normalizeEnumValue(p.Source, []string{"all", "context", "memory", "session_memory"}, "all", "source")
+	source, err := normalizeEnumValue(p.Source, []string{"all", "context", "memory"}, "all", "source")
 	if err != nil {
 		return ErrorResult(err.Error()), nil
 	}
-	kind, err := normalizeEnumValue(p.Kind, writeMemoryKinds, "", "kind")
+	id := strings.TrimSpace(p.ID)
+	if id != "" {
+		if source == "context" {
+			return ErrorResult("id applies only to memory; use source=memory"), nil
+		}
+		if strings.TrimSpace(p.Source) == "" {
+			source = "memory"
+		}
+	}
+	kind, err := normalizeEnumValue(p.Kind, readMemoryKinds, "", "kind")
 	if err != nil {
 		return ErrorResult(err.Error()), nil
 	}
@@ -117,18 +126,9 @@ func (t *searchContextTool) Invoke(ctx context.Context, u *UseContext, input jso
 		if t.memory == nil {
 			unavailable("memory", "memory is not enabled for this session")
 		} else {
-			req := MemoryReadRequest{Query: query, Kind: kind, Scope: scope, Limit: searchMemoryLimit(p.Limit, readMemoryDefaultLimit), SessionID: sessionID, WorkDir: workDir}
+			req := MemoryReadRequest{ID: id, Query: query, Kind: kind, Scope: scope, Limit: searchMemoryLimit(p.Limit, readMemoryDefaultLimit), SessionID: sessionID, WorkDir: workDir}
 			data, err := t.memory.ReadMemory(ctx, req)
 			record("memory", formatMemoryReadResult(data, req), err)
-		}
-	}
-	if source == "all" || source == "session_memory" {
-		if t.session == nil {
-			unavailable("session_memory", "session recall is unavailable")
-		} else {
-			req := SessionMemoryReadRequest{Query: query, Limit: searchMemoryLimit(p.Limit, readSessionMemoryDefaultLimit), SessionID: sessionID, WorkDir: workDir}
-			data, err := t.session.ReadSessionMemory(ctx, req)
-			record("session_memory", formatSessionMemoryReadResult(data, req), err)
 		}
 	}
 	b, err := json.Marshal(map[string]any{"sources": results})

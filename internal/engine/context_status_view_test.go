@@ -15,7 +15,7 @@ func TestContextStatusViews(t *testing.T) {
 	for _, view := range []string{"overview", "ranges", "messages", "invalid"} {
 		t.Run(view, func(t *testing.T) {
 			reg := tool.NewRegistry()
-			reg.Register(tool.ContextTools(nil, nil)...)
+			reg.Register(tool.ContextTools(nil)...)
 			client := &persistentClient{respond: func(index int, req cpanthropic.MessageRequest) (*sdk.Message, error) {
 				if index == 0 {
 					return backgroundMessage(t, backgroundCall("status", "acp_status", map[string]any{"view": view, "limit": 2})), nil

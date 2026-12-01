@@ -3,7 +3,6 @@ package workflowui
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -83,7 +82,6 @@ func TestSettingsExposeComputerUseAndJev(t *testing.T) {
 		TimeoutSec:         30,
 		RouteMinConfidence: 0.7,
 		Routing:            true,
-		MemoryJudge:        true,
 		Guardrail:          true,
 	}
 	_, url, _ := settingsServer(t, cfg)
@@ -146,7 +144,6 @@ func TestPostSettingsAppliesComputerUseAndJev(t *testing.T) {
 		"jev_timeout_sec":          45,
 		"jev_route_min_confidence": 0.75,
 		"jev_routing":              true,
-		"jev_memory_judge":         true,
 		"jev_guardrail":            true,
 		"jev_api_key_env":          "TYPESAFE_API_KEY",
 	})
@@ -167,7 +164,7 @@ func TestPostSettingsAppliesComputerUseAndJev(t *testing.T) {
 	if applied.Jev.RouteMinConfidence != 0.75 {
 		t.Fatalf("route_min_confidence = %v", applied.Jev.RouteMinConfidence)
 	}
-	if !applied.Jev.MemoryJudge || !applied.Jev.Guardrail {
+	if !applied.Jev.Guardrail {
 		t.Fatalf("jev subsystems = %+v", applied.Jev)
 	}
 	if applied.Jev.APIKeyEnv != "TYPESAFE_API_KEY" {
@@ -260,7 +257,6 @@ func TestPostSettingsDoesNotResetUnmentionedJevFields(t *testing.T) {
 		TimeoutSec:         30,
 		RouteMinConfidence: 0.7,
 		Routing:            true,
-		MemoryJudge:        true,
 		Guardrail:          false,
 	}
 	_, url, applied := settingsServer(t, cfg)
@@ -282,7 +278,7 @@ func TestPostSettingsDoesNotResetUnmentionedJevFields(t *testing.T) {
 	if applied.Jev.Model != "jev-latest" || applied.Jev.TimeoutSec != 30 {
 		t.Fatalf("jev = %+v", applied.Jev)
 	}
-	if applied.Jev.RouteMinConfidence != 0.7 || !applied.Jev.Routing || !applied.Jev.MemoryJudge {
+	if applied.Jev.RouteMinConfidence != 0.7 || !applied.Jev.Routing {
 		t.Fatalf("jev = %+v", applied.Jev)
 	}
 }
@@ -360,8 +356,8 @@ func TestSettingsExposeEmbedding(t *testing.T) {
 	if _, leaked := emb["api_key"]; leaked {
 		t.Fatal("embedding api key must not be sent to the client")
 	}
-	if !strings.Contains(filepath.ToSlash(fmt.Sprint(emb["dir"])), "/embeddings") {
-		t.Fatalf("dir = %v", emb["dir"])
+	if _, exists := emb["dir"]; exists {
+		t.Fatal("removed vector directory setting is still exposed")
 	}
 	serialized, _ := json.Marshal(body)
 	if bytes.Contains(serialized, []byte("emb_secret")) {
@@ -419,9 +415,6 @@ func TestPostSettingsAppliesEmbeddingAPIAndLocal(t *testing.T) {
 	}
 	if err := applied.Normalize(); err != nil {
 		t.Fatal(err)
-	}
-	if applied.Memory.Embedding.Dir != config.DefaultEmbeddingDir(applied.WorkDir) {
-		t.Fatalf("dir = %q", applied.Memory.Embedding.Dir)
 	}
 	if !strings.Contains(filepath.ToSlash(applied.Memory.Embedding.ModelPath), "embeddinggemma-300m_Q4_k_m.gguf") {
 		t.Fatalf("model_path = %q", applied.Memory.Embedding.ModelPath)

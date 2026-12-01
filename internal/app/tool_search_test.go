@@ -1,6 +1,7 @@
 package app
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/solosw/solcode/internal/config"
@@ -12,7 +13,7 @@ func TestToolSearchStartupAndReload(t *testing.T) {
 	cfg := config.Default()
 	cfg.WorkDir = t.TempDir()
 	cfg.Session.Dir = t.TempDir()
-	cfg.Memory.Dir = t.TempDir()
+	cfg.Memory.Path = filepath.Join(t.TempDir(), "memory.db")
 	cfg.Memory.Enabled, cfg.Session.Enabled, cfg.KnowledgeGraph.Enabled = false, false, false
 	cfg.Memory.Organizer.Enabled = false
 	off := false

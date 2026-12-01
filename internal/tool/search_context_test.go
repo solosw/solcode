@@ -23,19 +23,6 @@ func (r *searchMemoryReader) ReadMemory(_ context.Context, req MemoryReadRequest
 	return r.result, r.err
 }
 
-type searchSessionReader struct {
-	req    SessionMemoryReadRequest
-	result SessionMemoryReadResult
-	err    error
-	calls  int
-}
-
-func (r *searchSessionReader) ReadSessionMemory(_ context.Context, req SessionMemoryReadRequest) (SessionMemoryReadResult, error) {
-	r.req = req
-	r.calls++
-	return r.result, r.err
-}
-
 func invokeSearch(t *testing.T, search Tool, u *UseContext, input string) map[string]struct {
 	Status string          `json:"status"`
 	Data   json.RawMessage `json:"data"`
@@ -62,103 +49,70 @@ func invokeSearch(t *testing.T, search Tool, u *UseContext, input string) map[st
 	return out.Sources
 }
 
-func TestSearchContextCombinesSourcesAndPreservesSession(t *testing.T) {
+func TestSearchContextCombinesContextAndMemory(t *testing.T) {
 	memory := &searchMemoryReader{result: MemoryReadResult{Entries: []MemoryEntry{{Text: "remember build command", OtherSession: true}}, CrossSessionAllowed: true}}
-	session := &searchSessionReader{result: SessionMemoryReadResult{Entries: []SessionMemoryEntry{{Summary: "verified build command", SessionID: "child-session"}}}}
 	var contextReq contextcompression.Request
 	u := &UseContext{SessionID: "child-session", WorkDir: "/work/project", ContextControl: func(_ context.Context, name string, req contextcompression.Request) (any, error) {
-		if name != SearchContextToolName {
-			t.Fatalf("operation = %s", name)
-		}
 		contextReq = req
-		return map[string]any{"matches": []map[string]any{{"ref": "m12"}}, "next_offset": 3}, nil
+		return map[string]any{"matches": []map[string]any{{"ref": "m12"}}}, nil
 	}}
-	out := invokeSearch(t, NewSearchContextTool(memory, session), u, `{"query":"  build command  ","kind":"Workflow","scope":"PROJECT","offset":2,"limit":50}`)
-	if len(out) != 3 || out["context"].Status != "ok" || out["memory"].Status != "ok" || out["session_memory"].Status != "ok" {
-		t.Fatalf("sources = %+v", out)
+	out := invokeSearch(t, NewSearchContextTool(memory), u, "{\"query\":\"build command\",\"kind\":\"fact\",\"scope\":\"project\",\"offset\":2,\"limit\":50}")
+	if len(out) != 2 || out["context"].Status != "ok" || out["memory"].Status != "ok" {
+		t.Fatalf("sources=%+v", out)
 	}
 	if contextReq.Query != "build command" || contextReq.Offset != 2 || contextReq.Limit != 50 || !strings.Contains(string(out["context"].Data), "m12") {
-		t.Fatalf("context = %+v, %s", contextReq, out["context"].Data)
+		t.Fatalf("context=%+v", contextReq)
 	}
-	if memory.req.SessionID != u.SessionID || memory.req.WorkDir != u.WorkDir || memory.req.Kind != "workflow" || memory.req.Scope != "project" || memory.req.Limit != 25 || memory.req.Query != "build command" {
-		t.Fatalf("memory request = %+v", memory.req)
-	}
-	if session.req.SessionID != u.SessionID || session.req.WorkDir != u.WorkDir || session.req.Limit != 25 || session.req.Query != "build command" {
-		t.Fatalf("session request = %+v", session.req)
-	}
-	if !strings.Contains(string(out["memory"].Data), "other-session") {
-		t.Fatal("lost cross-session labeling")
+	if memory.req.SessionID != u.SessionID || memory.req.WorkDir != u.WorkDir || memory.req.Kind != "fact" || memory.req.Scope != "project" || memory.req.Limit != 25 {
+		t.Fatalf("memory request=%+v", memory.req)
 	}
 }
 
-func TestSearchContextEmptyQueryAndPartialFailures(t *testing.T) {
-	memory := &searchMemoryReader{result: MemoryReadResult{Beliefs: []string{"known command"}}}
-	session := &searchSessionReader{err: errors.New("recall disk unavailable")}
+func TestSearchContextEmptyQuerySkipsContextAndReportsMemoryErrors(t *testing.T) {
+	memory := &searchMemoryReader{err: errors.New("store unavailable")}
 	u := &UseContext{ContextControl: func(context.Context, string, contextcompression.Request) (any, error) {
-		t.Fatal("empty query must not search context")
+		t.Fatal("empty query searched context")
 		return nil, nil
 	}}
-	out := invokeSearch(t, NewSearchContextTool(memory, session), u, "{}")
-	if out["context"].Status != "skipped" || out["memory"].Status != "ok" || out["session_memory"].Status != "error" || !strings.Contains(out["session_memory"].Error, "recall disk unavailable") {
-		t.Fatalf("sources = %+v", out)
+	out := invokeSearch(t, NewSearchContextTool(memory), u, "{}")
+	if out["context"].Status != "skipped" || out["memory"].Status != "error" || !strings.Contains(out["memory"].Error, "store unavailable") {
+		t.Fatalf("sources=%+v", out)
 	}
-	if memory.req.Limit != 8 || session.req.Limit != 5 || !strings.Contains(string(out["memory"].Data), "known command") {
-		t.Fatalf("lost defaults or beliefs: %+v", out)
-	}
-	if !strings.Contains(string(out["memory"].Data), "opted out") {
-		t.Fatal("lost cross-session opt-out notice")
-	}
-	out = invokeSearch(t, NewSearchContextTool(nil, nil), nil, `{"query":"command"}`)
-	for name, result := range out {
-		if result.Status != "unavailable" {
-			t.Fatalf("%s = %+v", name, result)
-		}
+	if memory.req.Limit != 8 {
+		t.Fatalf("default limit=%d", memory.req.Limit)
 	}
 }
 
 func TestSearchContextSourceSelection(t *testing.T) {
-	for _, source := range []string{"context", "memory", "session_memory"} {
+	for _, source := range []string{"context", "memory"} {
 		t.Run(source, func(t *testing.T) {
 			memory := &searchMemoryReader{}
-			session := &searchSessionReader{}
 			contextCalls := 0
 			u := &UseContext{ContextControl: func(context.Context, string, contextcompression.Request) (any, error) {
 				contextCalls++
-				return map[string]any{"matches": []any{}}, nil
+				return map[string]any{}, nil
 			}}
-			out := invokeSearch(t, NewSearchContextTool(memory, session), u, `{"query":"command","source":"`+source+`"}`)
+			input, _ := json.Marshal(map[string]string{"query": "command", "source": source})
+			out := invokeSearch(t, NewSearchContextTool(memory), u, string(input))
 			if len(out) != 1 || out[source].Status != "ok" {
-				t.Fatalf("sources = %+v", out)
+				t.Fatalf("sources=%+v", out)
 			}
-			for name, calls := range map[string]int{"context": contextCalls, "memory": memory.calls, "session_memory": session.calls} {
-				expected := 0
-				if name == source {
-					expected = 1
-				}
-				if calls != expected {
-					t.Fatalf("%s called %d times", name, calls)
-				}
+			if (source == "memory" && contextCalls != 0) || (source == "context" && memory.calls != 0) {
+				t.Fatalf("unexpected calls context=%d memory=%d", contextCalls, memory.calls)
 			}
 		})
 	}
 }
 
-func TestSearchContextRejectsInvalidParametersBeforeReading(t *testing.T) {
-	for _, input := range []string{
-		`{"source":"foreign-session"}`, `{"source":"context"}`, `{"kind":"invalid"}`, `{"scope":"invalid"}`,
-		`{"query":"q","offset":-1}`, `{"limit":-1}`, `{"source":"session_memory","kind":"fact"}`,
-		`{"source":"memory","offset":1}`, `{"source":`,
-	} {
-		t.Run(input, func(t *testing.T) {
-			memory := &searchMemoryReader{}
-			session := &searchSessionReader{}
-			b, err := NewSearchContextTool(memory, session).Invoke(t.Context(), nil, json.RawMessage(input))
-			if err != nil || !b.IsError {
-				t.Fatalf("result=%+v, err=%v", b, err)
-			}
-			if memory.calls != 0 || session.calls != 0 {
-				t.Fatal("invalid parameters triggered reads")
-			}
-		})
+func TestSearchContextRejectsLegacyAndInvalidParameters(t *testing.T) {
+	for _, input := range []string{"{\"source\":\"session_memory\"}", "{\"source\":\"foreign-session\"}", "{\"source\":\"context\"}", "{\"kind\":\"invalid\"}", "{\"scope\":\"invalid\"}", "{\"query\":\"q\",\"offset\":-1}", "{\"limit\":-1}", "{\"source\":\"memory\",\"offset\":1}", "{\"source\": "} {
+		memory := &searchMemoryReader{}
+		b, err := NewSearchContextTool(memory).Invoke(t.Context(), nil, json.RawMessage(input))
+		if err != nil || !b.IsError {
+			t.Fatalf("input=%s result=%+v err=%v", input, b, err)
+		}
+		if memory.calls != 0 {
+			t.Fatal("invalid params triggered a read")
+		}
 	}
 }

@@ -106,9 +106,6 @@ func TestBuildJevDisabledReturnsNil(t *testing.T) {
 	if nilRuntime.router() != nil || nilRuntime.guardrail() != nil {
 		t.Fatal("a nil runtime must not produce router or guardrail")
 	}
-	if nilRuntime.memoryJudge() != nil || nilRuntime.memoryExtractor() != nil {
-		t.Fatal("a nil runtime must not produce memory judge or extractor")
-	}
 	if got := nilRuntime.SuggestWorkflow(context.Background(), "do a thing", nil); got != "" {
 		t.Fatalf("SuggestWorkflow = %q", got)
 	}
@@ -189,11 +186,10 @@ func TestBuildJevLocalMissingArtifactsReturnsNil(t *testing.T) {
 func TestBuildJevHonorsSubsystemToggles(t *testing.T) {
 	cfg := config.Default()
 	cfg.Jev = config.JevConfig{
-		Enabled:     true,
-		APIKey:      "k",
-		Routing:     true,
-		MemoryJudge: true,
-		Guardrail:   true,
+		Enabled:   true,
+		APIKey:    "k",
+		Routing:   true,
+		Guardrail: true,
 	}
 	if err := cfg.Normalize(); err != nil {
 		t.Fatal(err)
@@ -207,9 +203,6 @@ func TestBuildJevHonorsSubsystemToggles(t *testing.T) {
 	}
 	if jev.router() == nil {
 		t.Fatal("routing toggle did not enable the router")
-	}
-	if jev.memoryJudge() == nil || jev.memoryExtractor() == nil {
-		t.Fatal("memory_judge toggle did not enable judge and extractor")
 	}
 	if jev.guardrail() == nil {
 		t.Fatal("guardrail toggle did not enable the guardrail")
@@ -230,9 +223,6 @@ func TestBuildJevHonorsSubsystemToggles(t *testing.T) {
 	}
 	if jev.guardrail() != nil {
 		t.Fatal("guardrail should stay off unless enabled")
-	}
-	if jev.memoryJudge() != nil {
-		t.Fatal("memory judge should stay off unless enabled")
 	}
 }
 

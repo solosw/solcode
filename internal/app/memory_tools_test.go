@@ -2,32 +2,30 @@ package app
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"testing"
 
+	gomemory "github.com/solosw/gomemory"
 	"github.com/solosw/solcode/internal/config"
-	"github.com/solosw/solcode/internal/engine"
-	"github.com/solosw/solcode/internal/sessionmemory"
 	"github.com/solosw/solcode/internal/tool"
 )
 
-func TestUnifiedWriteStartupAndReload(t *testing.T) {
+func TestMemoryToolRegistrationAndNewStore(t *testing.T) {
 	cfg := config.Default()
 	cfg.WorkDir = t.TempDir()
 	cfg.Session.Dir = t.TempDir()
-	cfg.Memory.Dir = filepath.Join(t.TempDir(), "memory")
-	cfg.Memory.Enabled, cfg.Session.Enabled, cfg.KnowledgeGraph.Enabled = false, false, false
-	cfg.Memory.Organizer.Enabled = false
+	cfg.Memory.Enabled = false
+	cfg.KnowledgeGraph.Enabled = false
 	disabled := false
 	cfg.CodeGraph.Enabled = &disabled
+	cfg.Memory.Organizer.Enabled = false
 	application, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer application.Close()
 	var schema string
-	for i, enabled := range []bool{false, true, false} {
-		if i > 0 {
+	for _, enabled := range []bool{false, true, false} {
+		if enabled != cfg.Memory.Enabled {
 			cfg.Memory.Enabled = enabled
 			if err := application.ReloadFeatures(cfg, nil); err != nil {
 				t.Fatal(err)
@@ -35,43 +33,28 @@ func TestUnifiedWriteStartupAndReload(t *testing.T) {
 		}
 		entry := application.Tools.Find(tool.WriteMemoryToolName)
 		if entry == nil {
-			t.Fatal("unified write missing", enabled)
+			t.Fatalf("WriteMemory missing with enabled=%v", enabled)
 		}
 		raw, _ := json.Marshal(entry.InputSchema())
 		if schema != "" && schema != string(raw) {
-			t.Fatal("memory toggle changed shared write schema")
+			t.Fatal("memory toggle changed WriteMemory schema")
 		}
 		schema = string(raw)
-		selected := engine.SelectToolsForTurn(application.Tools.All(), nil, "WriteSessionMemory", map[string]bool{tool.WriteSessionMemoryToolName: true})
-		found := false
-		for _, candidate := range selected {
-			if candidate.Name() == tool.WriteSessionMemoryToolName {
-				t.Fatal("legacy writer exposed")
-			}
-			if candidate.Name() == tool.WriteMemoryToolName {
-				found = true
-			}
+		if application.Tools.Find("WriteSessionMemory") != nil {
+			t.Fatal("legacy session-memory writer is registered")
 		}
-		if !found {
-			t.Fatal("unified writer absent from core")
+		input, _ := json.Marshal(map[string]string{"memory": "Use Go tests.", "kind": "fact"})
+		result, err := entry.Invoke(t.Context(), &tool.UseContext{SessionID: "s1", WorkDir: cfg.WorkDir}, input)
+		if err != nil {
+			t.Fatal(err)
 		}
-		uctx := &tool.UseContext{SessionID: "s1", WorkDir: cfg.WorkDir}
-		result, err := entry.Invoke(t.Context(), uctx, json.RawMessage(`{"source":"session_memory","memory":"Problem: combine memory tools. Status: implemented and verified.","tags":["unified-memory"]}`))
-		if err != nil || result.IsError {
-			t.Fatalf("session write enabled=%v: %+v %v", enabled, result, err)
-		}
-		log, err := sessionmemory.NewStore(cfg.WorkDir).ReadForSession(t.Context(), "s1", "", 10)
-		if err != nil || len(log) == 0 {
-			t.Fatalf("session log not persisted: %v", err)
-		}
-		result, err = entry.Invoke(t.Context(), uctx, json.RawMessage(`{"memory":"Build Solcode with go build ./cmd/solcode.","kind":"workflow"}`))
-		if err != nil || result.IsError == enabled {
-			t.Fatalf("archival write enabled=%v: %+v %v", enabled, result, err)
+		if result.IsError == enabled {
+			t.Fatalf("write enabled=%v result=%+v", enabled, result)
 		}
 		if enabled {
-			items, err := application.MemoryStore.List(t.Context())
-			if err != nil || len(items) != 1 || items[0].SourceSessionID != "s1" || items[0].Text != "Build Solcode with go build ./cmd/solcode." {
-				t.Fatalf("archival write not persisted: %+v %v", items, err)
+			items, err := application.memory.store.List(t.Context(), gomemory.Partition{Scope: application.memory.scope(cfg.WorkDir, "s1", semanticLayer), Layer: semanticLayer})
+			if err != nil || len(items) != 1 {
+				t.Fatalf("new-store records=%+v err=%v", items, err)
 			}
 		}
 	}
@@ -80,14 +63,14 @@ func TestUnifiedWriteStartupAndReload(t *testing.T) {
 	if err := application.ReloadFeatures(cfg, nil); err != nil {
 		t.Fatal(err)
 	}
-	if application.Tools.Find(tool.WriteMemoryToolName) != nil || application.Tools.Find(tool.WriteSessionMemoryToolName) != nil {
-		t.Fatal("organizer exposed manual writers")
+	if application.Tools.Find(tool.WriteMemoryToolName) != nil {
+		t.Fatal("organizer should own memory writes")
 	}
 	cfg.Memory.Organizer.Enabled = false
 	if err := application.ReloadFeatures(cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	if application.Tools.Find(tool.WriteMemoryToolName) == nil {
-		t.Fatal("writer not restored when organizer disabled")
+		t.Fatal("WriteMemory not restored")
 	}
 }

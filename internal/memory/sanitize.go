@@ -10,18 +10,6 @@ var (
 	storedCodeLinePattern   = regexp.MustCompile(`^(?:var|func|if|for|switch|case|return|type|const)\b`)
 )
 
-func sanitizeStoredMemoryItem(item Item) (Item, bool, bool) {
-	cleaned := sanitizeStoredMemoryText(item.Text, item.Tags)
-	if cleaned == "" {
-		return item, false, false
-	}
-	if cleaned == strings.TrimSpace(item.Text) {
-		return item, false, true
-	}
-	item.Text = cleaned
-	return item, true, true
-}
-
 func sanitizeStoredMemoryText(text string, tags []string) string {
 	text = strings.TrimSpace(text)
 	if text == "" {

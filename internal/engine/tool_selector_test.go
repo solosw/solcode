@@ -46,10 +46,8 @@ func TestSelectToolsIncludesLSP(t *testing.T) {
 func TestSelectToolsIncludesSessionMemory(t *testing.T) {
 	all := []tool.Tool{
 		&stubTool{name: tool.WriteMemoryToolName, desc: "write memory or session log"},
-		&stubTool{name: tool.WriteSessionMemoryToolName, desc: "legacy session memory write"},
 		&stubTool{name: tool.SearchContextToolName, desc: "search context and memories"},
 		&stubTool{name: tool.ReadMemoryToolName, desc: "legacy memory read"},
-		&stubTool{name: tool.ReadSessionMemoryToolName, desc: "legacy session read"},
 	}
 	// No query: core tools must still be exposed, since session memory is
 	// written at session end and is not implied by the current prompt.

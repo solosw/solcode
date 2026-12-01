@@ -151,6 +151,56 @@ func TestSavingSettingsKeepsExistingSymlink(t *testing.T) {
 	}
 }
 
+func TestGomemoryPathsIgnoreLegacyDirectory(t *testing.T) {
+	workDir := t.TempDir()
+	legacyDir := filepath.Join(workDir, "memories")
+	if err := os.Mkdir(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyFile := filepath.Join(legacyDir, "old.json")
+	if err := os.WriteFile(legacyFile, []byte("old memory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Default()
+	if err := json.Unmarshal([]byte(`{"dir":"`+filepath.ToSlash(legacyDir)+`","tier_m1_ttl_hours":1,"retrieval_m2_limit":1,"promotion_confidence":1}`), &cfg.Memory); err != nil {
+		t.Fatal(err)
+	}
+	cfg.WorkDir = workDir
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(ProjectStateDir(workDir), "gomemory", "memory.db")
+	if cfg.Memory.Path != want {
+		t.Fatalf("database path = %q, want %q", cfg.Memory.Path, want)
+	}
+	if got := DefaultMemoryPath(""); got != filepath.Join(UserStateDir(), "gomemory", "memory.db") {
+		t.Fatalf("global database path = %q", got)
+	}
+	raw, err := json.Marshal(cfg.Memory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"dir", "tier_m1_ttl_hours", "retrieval_m2_limit", "promotion_confidence"} {
+		if _, ok := saved[key]; ok {
+			t.Fatalf("obsolete memory field %q serialized", key)
+		}
+	}
+	if data, err := os.ReadFile(legacyFile); err != nil || string(data) != "old memory" {
+		t.Fatalf("legacy memory changed: %q, %v", data, err)
+	}
+	cfg.Memory.Path = filepath.Join("custom", "memory.db")
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(workDir, "custom", "memory.db"); cfg.Memory.Path != want {
+		t.Fatalf("relative database path = %q, want %q", cfg.Memory.Path, want)
+	}
+}
+
 func TestFailedSettingsReplacementKeepsExistingTarget(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "settings.local.json")

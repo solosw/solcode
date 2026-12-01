@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/solosw/solcode/internal/config"
-	"github.com/solosw/solcode/internal/sessionmemory"
 	"github.com/solosw/solcode/internal/systemone"
 	"github.com/solosw/solcode/internal/tool"
 )
@@ -17,6 +16,15 @@ const (
 	maxJudgedTodos = 24
 	maxJudgedFiles = 24
 )
+
+// todoJudgment is a working snapshot annotated by Jev when enabled.
+type todoJudgment struct {
+	ID      string `json:"id"`
+	Content string `json:"content"`
+	Status  string `json:"status"`
+	Valid   bool   `json:"valid"`
+	Done    bool   `json:"done"`
+}
 
 // sessionTaskContext prefers the current turn prompt, falling back to the
 // session summary when the prompt is empty.
@@ -48,15 +56,15 @@ func loadSessionTodos(workDir string) []tool.TodoItem {
 	return out
 }
 
-func snapshotTodosWithoutJev(todos []tool.TodoItem) []sessionmemory.TodoJudgment {
-	out := make([]sessionmemory.TodoJudgment, 0, len(todos))
+func snapshotTodosWithoutJev(todos []tool.TodoItem) []todoJudgment {
+	out := make([]todoJudgment, 0, len(todos))
 	for _, todo := range todos {
-		item := sessionmemory.TodoJudgment{
+		item := todoJudgment{
 			ID:      strings.TrimSpace(todo.ID),
 			Content: strings.TrimSpace(todo.Content),
 			Status:  strings.TrimSpace(todo.Status),
 			Valid:   true,
-			Done:    strings.TrimSpace(todo.Status) == sessionmemory.TodoCompleted,
+			Done:    strings.TrimSpace(todo.Status) == "completed",
 		}
 		out = append(out, item)
 	}
@@ -66,7 +74,7 @@ func snapshotTodosWithoutJev(todos []tool.TodoItem) []sessionmemory.TodoJudgment
 // judgeSessionTodos asks Jev which items are still valid for the task and which
 // are done. When Jev is off or fails, every item is kept as valid and Done
 // follows the model-authored status.
-func (j *jevRuntime) judgeSessionTodos(ctx context.Context, task string, todos []tool.TodoItem) []sessionmemory.TodoJudgment {
+func (j *jevRuntime) judgeSessionTodos(ctx context.Context, task string, todos []tool.TodoItem) []todoJudgment {
 	base := snapshotTodosWithoutJev(todos)
 	if j == nil || j.decider == nil || !j.decider.Enabled() || strings.TrimSpace(task) == "" || len(base) == 0 {
 		return base
@@ -113,14 +121,14 @@ func (j *jevRuntime) judgeSessionTodos(ctx context.Context, task string, todos [
 		if len(valid) > 0 {
 			base[idx].Valid = validSet[name]
 		}
-		if doneSet[name] || base[idx].Status == sessionmemory.TodoCompleted {
+		if doneSet[name] || base[idx].Status == "completed" {
 			base[idx].Done = true
 		}
 	}
 	return base
 }
 
-func todoCandidateName(index int, todo sessionmemory.TodoJudgment) string {
+func todoCandidateName(index int, todo todoJudgment) string {
 	label := strings.TrimSpace(todo.ID)
 	if label == "" {
 		label = strings.TrimSpace(todo.Content)
@@ -131,7 +139,7 @@ func todoCandidateName(index int, todo sessionmemory.TodoJudgment) string {
 	return fmt.Sprintf("%d:%s", index+1, truncateRunesLocal(label, 80))
 }
 
-func todoCandidateDescription(todo sessionmemory.TodoJudgment) string {
+func todoCandidateDescription(todo todoJudgment) string {
 	parts := make([]string, 0, 3)
 	if todo.ID != "" {
 		parts = append(parts, "id="+todo.ID)

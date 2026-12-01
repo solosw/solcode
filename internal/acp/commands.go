@@ -75,6 +75,7 @@ func slashHelpText() string {
 		"/effort — select thinking effort",
 		"/sessions — list or switch saved sessions",
 		"/compact — compact the current session now",
+		"/memory save-procedure <text> — save an explicitly confirmed reusable procedure",
 		"/checkpoints — list code checkpoints for the current session",
 		"/checkpoint-name <name> [turn] — label a checkpoint (default: newest)",
 		"/rewind <turn|name> — restore workspace files to a previous turn (code only)",
@@ -170,6 +171,13 @@ func (s *Server) handleSlashCommand(ctx context.Context, sess *acpSession, input
 		msg := s.slashProxy(sess, cmd.Args, persistencePath)
 		s.emitText(sess, "agent_message_chunk", msg)
 		return true, StopReasonEndTurn, nil
+	case "memory":
+		msg, err := sess.application.HandleMemoryCommand(ctx, sess.persistID(), sess.workDir, cmd.Args)
+		if err != nil {
+			return true, stopReasonFromErr(ctx, err), errIfNotCancel(ctx, err)
+		}
+		s.emitText(sess, "agent_message_chunk", msg)
+		return true, StopReasonEndTurn, nil
 	case "compact":
 		msg, err := s.slashCompact(ctx, sess)
 		if err != nil {
@@ -233,7 +241,7 @@ func (s *Server) handleSlashCommand(ctx context.Context, sess *acpSession, input
 func isBuiltinSlashCommand(name string) bool {
 	switch name {
 	case "help", "status", "clear", "model", "provider", "effort", "sessions", "compact",
-		"checkpoints", "checkpoint-name", "rewind",
+		"checkpoints", "checkpoint-name", "rewind", "memory",
 		"fix-session", "new-session", "skills", "mcp", "proxy", "goal", "workflows",
 		"workflow", "workflow-edit", "web-ui":
 		return true

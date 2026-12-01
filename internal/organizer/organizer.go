@@ -61,34 +61,23 @@ type LocalGenerator interface {
 	Close() error
 }
 
-// Kind/Scope/Tier mirror the memory package vocabulary. They are duplicated as
-// plain strings so this package does not depend on internal/memory, which lets
-// memory import organizer without a cycle.
+// CandidateKind is the semantic record type proposed by the organizer.
 type CandidateKind string
 
 const (
 	CandidateFact       CandidateKind = "fact"
 	CandidatePreference CandidateKind = "preference"
-	CandidateConstraint CandidateKind = "constraint"
-	CandidateTask       CandidateKind = "task"
-	CandidateWorkflow   CandidateKind = "workflow"
-)
-
-// CandidateTier is the suggested memory tier (M1..M5).
-type CandidateTier string
-
-const (
-	CandidateTierSensory    CandidateTier = "M1"
-	CandidateTierWorking    CandidateTier = "M2"
-	CandidateTierShortTerm  CandidateTier = "M3"
-	CandidateTierLongTerm   CandidateTier = "M4"
-	CandidateTierProcedural CandidateTier = "M5"
+	CandidateEvent      CandidateKind = "event"
+	CandidateRule       CandidateKind = "rule"
+	CandidateHabit      CandidateKind = "habit"
 )
 
 // Input is one session handed to the organizer.
 type Input struct {
 	SessionID string
 	WorkDir   string
+	// UserPrompt is the trusted user message, kept separate from tool/transcript data.
+	UserPrompt string
 	// Transcript is the session text to summarize (chat and/or tool trace).
 	Transcript string
 	// PreviousSummary carries the prior summary so a refresh does not lose
@@ -104,25 +93,19 @@ type Input struct {
 	Todos []string
 	// ToolFacts are deterministic bullets (edits, validation commands, tools).
 	ToolFacts []string
-	// RelatedMemories are short existing archival snippets (id + text) so the
-	// model can supersede or avoid duplicating known rules.
+	// RelatedMemories are short existing semantic snippets that help avoid
+	// extracting duplicates.
 	RelatedMemories []string
 }
 
 // Candidate is one proposed long-term memory.
 type Candidate struct {
-	Kind       CandidateKind `json:"kind"`
-	Scope      string        `json:"scope"`
-	Tier       CandidateTier `json:"suggested_tier"`
-	Confidence float64       `json:"confidence"`
-	Text       string        `json:"canonical_text"`
-	Tags       []string      `json:"tags"`
-	Reason     string        `json:"reason"`
-	// Status is an optional governance hint (active|superseded|expired|contradicted).
-	// Empty/unknown normalizes to active at parse time.
-	Status string `json:"status,omitempty"`
-	// Supersedes is an optional older memory id or short topic key this candidate replaces.
-	Supersedes string `json:"supersedes,omitempty"`
+	Kind         CandidateKind `json:"kind"`
+	Confidence   float64       `json:"confidence"`
+	Text         string        `json:"text"`
+	Tags         []string      `json:"tags,omitempty"`
+	Reason       string        `json:"reason,omitempty"`
+	UserEvidence string        `json:"user_evidence,omitempty"`
 }
 
 // Result is one organizer outcome.
@@ -246,6 +229,16 @@ func (o *Organizer) Organize(ctx context.Context, input Input) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	validated := parsed.Candidates[:0]
+	for _, candidate := range parsed.Candidates {
+		if candidate.Kind == CandidateRule || candidate.Kind == CandidateHabit || candidate.Kind == CandidatePreference {
+			if !ProjectConventionEvidence(string(candidate.Kind), candidate.Text, candidate.UserEvidence, input.UserPrompt) {
+				continue
+			}
+		}
+		validated = append(validated, candidate)
+	}
+	parsed.Candidates = validated
 	parsed.Model = o.gen.Name()
 	parsed.Elapsed = time.Since(start)
 	if len(parsed.Candidates) > o.maxCandidates {

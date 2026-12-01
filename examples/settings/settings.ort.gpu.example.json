@@ -4,7 +4,6 @@
     "type": "local",
     "model": "Kev-4B-Q8_0.gguf",
     "routing": true,
-    "memory_judge": true,
     "guardrail": true
   },
   "memory": {

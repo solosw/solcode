@@ -4,8 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"encoding/json"
+	gomemory "github.com/solosw/gomemory"
 	app "github.com/solosw/solcode/internal/app"
-	"github.com/solosw/solcode/internal/memory"
 )
 
 func TestSummarizeForContextStructuredSections(t *testing.T) {
@@ -56,10 +57,10 @@ func TestSummarizeForContextIncludesPriorSummaryContext(t *testing.T) {
 }
 
 func TestSummarizeForContextMergesExtractedMemoryItems(t *testing.T) {
-	items := []memory.Item{
-		{Text: "Compacted session file modifications: internal/app/app.go: edited memory trigger and retrieval budget.", Kind: memory.KindTask, Tags: []string{"code-change", "files", "modifications"}},
-		{Text: "Compacted session validation/build commands run: go test ./internal/app -run TestMemorySummaryTriggerUses70PercentThreshold -v.", Kind: memory.KindTask, Tags: []string{"validation", "build"}},
-		{Text: "Intended retrieval memory budget is 10%-capped with 10k-50k token bounds.", Kind: memory.KindConstraint, Tags: []string{"memory", "budget"}},
+	items := []gomemory.Memory{
+		{Content: "Compacted session file modifications: internal/app/app.go: edited memory trigger and retrieval budget.", Kind: gomemory.KindEvent, Attributes: map[string]json.RawMessage{"tags": json.RawMessage(`["code-change","files","modifications"]`)}},
+		{Content: "Compacted session validation/build commands run: go test ./internal/app -run TestMemorySummaryTriggerUses70PercentThreshold -v.", Kind: gomemory.KindEvent, Attributes: map[string]json.RawMessage{"tags": json.RawMessage(`["validation","build"]`)}},
+		{Content: "Intended retrieval memory budget is 10%-capped with 10k-50k token bounds.", Kind: gomemory.KindPreference},
 	}
 	summary := app.TestOnlySummarizeForContextWithItems("user: 继续优化记忆摘要", "", items)
 	for _, want := range []string{

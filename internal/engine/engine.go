@@ -255,12 +255,17 @@ type RunRequest struct {
 	CompactMessages func(context.Context, []sdk.MessageParam) ([]sdk.MessageParam, error)
 	SkipPrompt      bool
 	// CompactOnly runs compress without continuing the task.
-	CompactOnly      bool
-	AgentConfig      agent.AgentConfig
-	SessionID        string
-	Messages         []sdk.MessageParam
-	SessionSummary   string
-	MemoryContext    []ContextItem
+	CompactOnly    bool
+	AgentConfig    agent.AgentConfig
+	SessionID      string
+	Messages       []sdk.MessageParam
+	SessionSummary string
+	MemoryContext  []ContextItem
+	// ProjectMemory is a stable system-prompt snapshot for this run.
+	ProjectMemory string
+	// RefreshMemory returns candidate indexes at model-call boundaries.
+	// The supplied conversation snapshot is read-only.
+	RefreshMemory    func(context.Context, []sdk.MessageParam) ([]ContextItem, error)
 	ProjectKnowledge string
 }
 
@@ -404,6 +409,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 		DisableToolSearch:    e.config.DisableToolSearch,
 		AgentInstructions:    cfg.RoleInstructions,
 		ProjectRules:         e.config.ProjectRules,
+		ProjectMemory:        runReq.ProjectMemory,
 		Skills:               e.config.Skills,
 		SkillNames:           e.config.SkillNames,
 	}
@@ -700,6 +706,13 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 		}
 		if builder.EfficiencyNote != "" && workingSet.HasContext() {
 			builder.WorkingSet = workingSet.InjectionText()
+		}
+		if runReq.RefreshMemory != nil {
+			items, err := runReq.RefreshMemory(ctx, append([]sdk.MessageParam(nil), messages...))
+			if err != nil {
+				return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: fmt.Sprintf("refresh memory: %v", err), NoRetry: true}, Messages: messages}
+			}
+			runReq.MemoryContext = items
 		}
 		messages = dynamic.append(messages, builder, runReq, workingSetTaskChanged)
 		workingSetTaskChanged = false

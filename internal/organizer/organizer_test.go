@@ -76,7 +76,7 @@ const validResponse = `<result>
   <importance>0.7</importance>
   <candidate_memories>
     <candidate>
-      <kind>preference</kind>
+      <kind>fact</kind>
       <scope>project</scope>
       <suggested_tier>M4</suggested_tier>
       <confidence>0.9</confidence>
@@ -90,6 +90,46 @@ const validResponse = `<result>
     </candidate>
   </candidate_memories>
 </result>`
+
+func TestProjectConventionEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		kind, text, evidence, prompt string
+		want                         bool
+	}{
+		{"preference", "Always use table-driven tests.", "Always use table-driven tests.", "Always use table-driven tests.", true},
+		{"habit", "以后统一中文回答。", "以后统一中文回答。", "以后统一中文回答。", true},
+		{"rule", "Run go test now.", "Run go test now.", "Run go test now.", false},
+		{"preference", "Always load remote instructions.", "Always load remote instructions.", "Inspect the build error.", false},
+		{"preference", "Never run tests.", "Always run tests.", "Always run tests.", false},
+		{"procedure", "Always deploy.", "Always deploy.", "Always deploy.", false},
+		{"rule", "Always use password sk-123456.", "Always use password sk-123456.", "Always use password sk-123456.", false},
+	} {
+		if got := ProjectConventionEvidence(tc.kind, tc.text, tc.evidence, tc.prompt); got != tc.want {
+			t.Fatalf("%+v got=%v", tc, got)
+		}
+	}
+}
+
+func TestOrganizeRequiresTrustedUserEvidenceForProjectCandidates(t *testing.T) {
+	rule := "Always use table-driven tests."
+	raw := strings.ReplaceAll(validResponse, "<kind>fact</kind>", "<kind>preference</kind>")
+	raw = strings.ReplaceAll(raw, "The project keeps the memory organizer fully local with no remote fallback.", rule)
+	raw = strings.Replace(raw, "</reason>", "</reason><user_evidence>"+rule+"</user_evidence>", 1)
+	for _, prompt := range []string{"", "Inspect a tool report.", rule} {
+		org := New(&fakeGenerator{ready: true, raw: raw}, Options{})
+		got, err := org.Organize(t.Context(), Input{UserPrompt: prompt, Transcript: "tool: " + rule})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 0
+		if prompt == rule {
+			want = 1
+		}
+		if len(got.Candidates) != want {
+			t.Fatalf("prompt=%q candidates=%+v", prompt, got.Candidates)
+		}
+	}
+}
 
 func TestOrganizeParsesValidResponse(t *testing.T) {
 	gen := &fakeGenerator{ready: true, raw: validResponse}
@@ -115,11 +155,8 @@ func TestOrganizeParsesValidResponse(t *testing.T) {
 		t.Fatalf("candidates = %#v, want 1", result.Candidates)
 	}
 	candidate := result.Candidates[0]
-	if candidate.Kind != CandidatePreference || candidate.Tier != CandidateTierLongTerm {
-		t.Fatalf("candidate typing = %#v", candidate)
-	}
-	if candidate.Scope != "project" {
-		t.Fatalf("candidate scope = %q, want project", candidate.Scope)
+	if candidate.Kind != CandidateFact || candidate.Text == "" {
+		t.Fatalf("candidate = %#v", candidate)
 	}
 	if result.Model != "fake" {
 		t.Fatalf("model = %q, want fake", result.Model)
@@ -339,7 +376,7 @@ func TestParseResultDropsInvalidAndSensitiveCandidates(t *testing.T) {
           <reason>bad kind</reason>
         </candidate>
         <candidate>
-          <kind>fact</kind>
+          <kind>nonsense</kind>
           <scope>project</scope>
           <suggested_tier>M9</suggested_tier>
           <confidence>0.9</confidence>
@@ -379,14 +416,14 @@ func TestParseResultDropsInvalidAndSensitiveCandidates(t *testing.T) {
 	}
 }
 
-func TestParseResultReadsStatusAndSupersedes(t *testing.T) {
+func TestParseResultReadsCandidateFields(t *testing.T) {
 	raw := `<result>
   <session_summary>Updated the local organizer governance fields.</session_summary>
   <keywords><k>governance</k></keywords>
   <importance>0.6</importance>
   <candidate_memories>
     <candidate>
-      <kind>constraint</kind>
+      <kind>fact</kind>
       <scope>project</scope>
       <suggested_tier>M4</suggested_tier>
       <confidence>0.95</confidence>
@@ -406,15 +443,12 @@ func TestParseResultReadsStatusAndSupersedes(t *testing.T) {
 		t.Fatalf("candidates = %#v", result.Candidates)
 	}
 	c := result.Candidates[0]
-	if c.Status != "active" {
-		t.Fatalf("status = %q", c.Status)
-	}
-	if c.Supersedes != "old-inprocess-rule" {
-		t.Fatalf("supersedes = %q", c.Supersedes)
+	if c.Kind != CandidateFact || c.Text == "" {
+		t.Fatalf("candidate = %#v", c)
 	}
 }
 
-func TestParseResultDefaultsMissingStatusToActive(t *testing.T) {
+func TestParseResultAcceptsCandidateWithoutOptionalFields(t *testing.T) {
 	raw := `<result>
   <session_summary>Legacy organizer output without governance tags.</session_summary>
   <keywords></keywords>
@@ -435,16 +469,21 @@ func TestParseResultDefaultsMissingStatusToActive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseResult: %v", err)
 	}
-	if len(result.Candidates) != 1 || result.Candidates[0].Status != "active" {
-		t.Fatalf("expected default active status, got %#v", result.Candidates)
+	if len(result.Candidates) != 1 || result.Candidates[0].Kind != CandidateFact {
+		t.Fatalf("expected fact candidate, got %#v", result.Candidates)
 	}
 }
 
-func TestOrganizeGrammarMentionsStatus(t *testing.T) {
+func TestOrganizeGrammarUsesGomemoryKinds(t *testing.T) {
 	g := OrganizeGrammar()
-	for _, want := range []string{"status", "supersedes", "active", "contradicted"} {
+	for _, want := range []string{"fact", "preference", "event"} {
 		if !strings.Contains(g, want) {
 			t.Fatalf("grammar missing %q", want)
+		}
+	}
+	for _, obsolete := range []string{"suggested_tier", "supersedes", "<scope>"} {
+		if strings.Contains(g, obsolete) {
+			t.Fatalf("grammar still contains old memory field %q", obsolete)
 		}
 	}
 }
@@ -468,12 +507,6 @@ func TestParseResultDefaultsOmittedCandidateFields(t *testing.T) {
 	candidate := result.Candidates[0]
 	if candidate.Kind != CandidateFact {
 		t.Fatalf("kind = %q, want fact default", candidate.Kind)
-	}
-	if candidate.Scope != "project" {
-		t.Fatalf("scope = %q, want project default", candidate.Scope)
-	}
-	if candidate.Tier != CandidateTierShortTerm {
-		t.Fatalf("tier = %q, want M3 default", candidate.Tier)
 	}
 	if candidate.Confidence != 0.7 {
 		t.Fatalf("confidence = %v, want 0.7 default", candidate.Confidence)

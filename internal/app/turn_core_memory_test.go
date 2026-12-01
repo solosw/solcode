@@ -1,99 +1,85 @@
 package app
 
 import (
-	"context"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	gomemory "github.com/solosw/gomemory"
 	"github.com/solosw/solcode/internal/config"
-	"github.com/solosw/solcode/internal/memory"
 	"github.com/solosw/solcode/internal/session"
 )
 
-func TestRetrieveTurnCoreMemoryContextInjectsCoreAndBeliefs(t *testing.T) {
-	work := t.TempDir()
-	memDir := filepath.Join(work, "memories")
-	store := memory.NewFileStore(memDir)
-	mgr := memory.NewManager(store, nil, nil)
-
-	pref := memory.NewItem("User prefers concise Chinese replies in this project", memory.TierLongTerm, "main")
-	pref.Kind = memory.KindPreference
-	pref.Scope = memory.ScopeProject
-	pref.Confidence = 0.9
-	if _, err := store.Save(context.Background(), pref); err != nil {
-		t.Fatal(err)
-	}
-	rule := memory.NewItem("Never commit generated files under internal/generated", memory.TierLongTerm, "main")
-	rule.Kind = memory.KindConstraint
-	rule.Scope = memory.ScopeProject
-	rule.Confidence = 0.95
-	if _, err := store.Save(context.Background(), rule); err != nil {
-		t.Fatal(err)
-	}
-
-	application := &App{
-		Config: config.Config{
-			WorkDir: work,
-			Memory:  config.MemoryConfig{Enabled: true, Dir: memDir},
-			Session: config.SessionConfig{Dir: t.TempDir(), DefaultSession: "main"},
-		},
-		MemoryManager: mgr,
-		MemoryStore:   store,
-	}
-	current := &session.Session{}
-	current.Metadata.ID = session.SessionID("main")
-	current.Metadata.WorkDir = work
-	// Cross-session off, not a new session → turn-level lightweight path.
-	cross := false
-	current.Metadata.CrossSessionMemory = &cross
-
-	items, err := application.retrieveNewSessionMemoryContext(context.Background(), "hello", current, false)
+func newTestMemoryRuntime(t *testing.T, workDir string) *memoryRuntime {
+	t.Helper()
+	runtime, err := openMemoryRuntimeAt(t.Context(), workDir, filepath.Join(t.TempDir(), "memory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) == 0 {
-		t.Fatal("expected turn-level core/beliefs injection")
-	}
-	var sawCore, sawBeliefs bool
-	var blob strings.Builder
-	for _, item := range items {
-		if item.Source == "core" {
-			sawCore = true
+	t.Cleanup(func() {
+		if err := runtime.close(); err != nil {
+			t.Errorf("close memory: %v", err)
 		}
-		if item.Source == "beliefs" {
-			sawBeliefs = true
+	})
+	return runtime
+}
+
+func TestRetrieveTurnMemoryHonorsCrossSessionConsent(t *testing.T) {
+	work := t.TempDir()
+	runtime := newTestMemoryRuntime(t, work)
+	for _, entry := range []struct{ sessionID, content string }{
+		{"main", "Project Go tests use table-driven fixtures."},
+		{"other", "Project Go tests include foreign-session benchmarks."},
+	} {
+		_, err := runtime.remember(t.Context(), semanticLayer, runtime.scope(work, entry.sessionID, semanticLayer), gomemory.KindFact, entry.content, nil, []gomemory.SourceRef{{ID: entry.sessionID, Role: "session"}})
+		if err != nil {
+			t.Fatal(err)
 		}
-		blob.WriteString(item.Content)
-		blob.WriteByte('\n')
 	}
-	if !sawCore && !sawBeliefs {
-		t.Fatalf("items = %#v, want core and/or beliefs", items)
-	}
-	text := blob.String()
-	if !strings.Contains(text, "concise Chinese") && !strings.Contains(text, "generated") {
-		t.Fatalf("injection missing remembered content: %q", text)
+	application := &App{Config: config.Config{WorkDir: work, Memory: config.MemoryConfig{Enabled: true}}, memory: runtime}
+	current := session.NewSession("main", work, "test-model")
+	for _, allowed := range []bool{false, true} {
+		current.Metadata.CrossSessionMemory = &allowed
+		items, err := application.retrieveNewSessionMemoryContext(t.Context(), "Go tests", current, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var text strings.Builder
+		for _, item := range items {
+			text.WriteString(item.Content)
+		}
+		if !strings.Contains(text.String(), "table-driven") {
+			t.Fatalf("own memory missing: %#v", items)
+		}
+		if got := strings.Contains(text.String(), "foreign-session"); got != allowed {
+			t.Fatalf("cross-session allowed=%v, items=%#v", allowed, items)
+		}
 	}
 }
 
-func TestRetrieveTurnCoreMemoryContextEmptyStore(t *testing.T) {
+func TestRetrieveTurnMemoryEmptyStore(t *testing.T) {
 	work := t.TempDir()
-	store := memory.NewFileStore(filepath.Join(work, "memories"))
-	application := &App{
-		Config: config.Config{
-			WorkDir: work,
-			Memory:  config.MemoryConfig{Enabled: true},
-		},
-		MemoryManager: memory.NewManager(store, nil, nil),
-		MemoryStore:   store,
-	}
-	current := &session.Session{}
-	current.Metadata.ID = "empty"
-	items, err := application.retrieveTurnCoreMemoryContext(context.Background(), current, "x")
+	application := &App{Config: config.Config{WorkDir: work, Memory: config.MemoryConfig{Enabled: true}}, memory: newTestMemoryRuntime(t, work)}
+	current := session.NewSession("empty", work, "test-model")
+	items, err := application.retrieveNewSessionMemoryContext(t.Context(), "Go tests", current, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(items) != 0 {
 		t.Fatalf("items = %#v", items)
+	}
+}
+
+func TestRetrieveTurnMemoryDisabledClearsBootstrap(t *testing.T) {
+	work := t.TempDir()
+	application := &App{Config: config.Config{WorkDir: work}, memory: newTestMemoryRuntime(t, work)}
+	current := session.NewSession("main", work, "test-model")
+	current.Metadata.MemoryBootstrapPending = true
+	items, err := application.retrieveNewSessionMemoryContext(t.Context(), "Go tests", current, true)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("items=%#v err=%v", items, err)
+	}
+	if current.Metadata.MemoryBootstrapPending {
+		t.Fatal("bootstrap pending was not cleared")
 	}
 }

@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	gomemory "github.com/solosw/gomemory"
 	"github.com/solosw/solcode/internal/changegraph"
 	"github.com/solosw/solcode/internal/config"
-	"github.com/solosw/solcode/internal/memory"
 	"github.com/solosw/solcode/internal/session"
 )
 
@@ -229,23 +229,6 @@ func TestRefreshSessionSummaryUsesAIAndPersistsResult(t *testing.T) {
 	}
 }
 
-type recordingMemoryExtractor struct {
-	input memory.ExtractionInput
-}
-
-func (e *recordingMemoryExtractor) ExtractMemories(_ context.Context, input memory.ExtractionInput) ([]memory.MemoryJudgement, error) {
-	e.input = input
-	return []memory.MemoryJudgement{{
-		ShouldStore:   true,
-		Kind:          memory.KindTask,
-		Scope:         memory.ScopeProject,
-		SuggestedTier: memory.TierShortTerm,
-		Confidence:    0.9,
-		CanonicalText: "Token validation implementation was completed.",
-		Tags:          []string{"compaction"},
-	}}, nil
-}
-
 type testHandoffWriter struct{}
 
 func (testHandoffWriter) Summarize(_ context.Context, previous, transcript string) (string, error) {
@@ -333,83 +316,49 @@ func TestOrdinaryTurnsDoNotInjectDynamicMemoryContext(t *testing.T) {
 	if got := application.projectKnowledgeForRequest(context.Background(), current, "continue"); got != "" {
 		t.Fatalf("projectKnowledgeForRequest() = %q, want empty on ordinary turns", got)
 	}
-	// No MemoryManager / memory disabled → bootstrap still clears the flag but
-	// injects nothing (ordinary established turns with a manager are gated by
-	// shouldRetrieveNewSessionMemory separately).
+	// An unavailable memory runtime still consumes the bootstrap marker.
 	items, err := application.retrieveNewSessionMemoryContext(context.Background(), "continue", current, false)
 	if err != nil {
 		t.Fatalf("retrieveNewSessionMemoryContext() = %v", err)
 	}
 	if len(items) != 0 {
-		t.Fatalf("retrieveNewSessionMemoryContext() = %#v, want no injection without a memory manager", items)
+		t.Fatalf("retrieveNewSessionMemoryContext() = %#v, want no injection without a memory runtime", items)
 	}
 	if current.Metadata.MemoryBootstrapPending {
 		t.Fatal("expected MemoryBootstrapPending flag to be cleared")
 	}
 }
 
-func TestOptInBootstrapInjectsCoreMemory(t *testing.T) {
+func TestOptInBootstrapInjectsGomemory(t *testing.T) {
 	cfg := config.Default()
 	cfg.Memory.Enabled = true
 	dir := t.TempDir()
-	memStore := memory.NewFileStore(filepath.Join(dir, "memories"))
-	mgr := memory.NewManager(memStore, memory.DefaultGate{}, memory.StaticJudge{})
-	_, err := mgr.RememberOrganizerCandidate(context.Background(), memory.OrganizerCandidateInput{
-		Text:       "User prefers concise replies in Chinese.",
-		Kind:       memory.KindPreference,
-		Scope:      memory.ScopeGlobal,
-		Tier:       memory.TierLongTerm,
-		Confidence: 0.95,
-		Reason:     "preference",
-	})
+	cfg.WorkDir = dir
+	runtime := newTestMemoryRuntime(t, dir)
+	_, err := runtime.remember(t.Context(), semanticLayer, runtime.scope(dir, "other", semanticLayer), gomemory.KindPreference, "User prefers concise replies in Chinese.", nil, []gomemory.SourceRef{{ID: "other", Role: "session"}})
 	if err != nil {
 		t.Fatalf("seed memory: %v", err)
 	}
-	application := &App{Config: cfg, MemoryManager: mgr, MemoryStore: memStore}
+	application := &App{Config: cfg, memory: runtime}
 	current := session.NewSession("boot", dir, cfg.Model)
 	allowed := true
 	current.Metadata.CrossSessionMemory = &allowed
 	current.Metadata.MemoryBootstrapPending = true
-
-	items, err := application.retrieveNewSessionMemoryContext(context.Background(), "continue in Chinese", current, false)
+	items, err := application.retrieveNewSessionMemoryContext(t.Context(), "Chinese", current, false)
 	if err != nil {
-		t.Fatalf("retrieve: %v", err)
+		t.Fatal(err)
 	}
-	if len(items) == 0 {
-		t.Fatal("expected opt-in bootstrap to inject core/archival memory")
-	}
-	foundCore := false
+	found := false
 	for _, item := range items {
-		if item.Source == "core" || strings.Contains(item.Content, "concise replies") {
-			foundCore = true
+		if item.Title == semanticLayer && strings.Contains(item.Content, "concise replies") {
+			found = true
 		}
 	}
-	if !foundCore {
-		t.Fatalf("bootstrap items = %#v, want core preference", items)
+	if !found {
+		t.Fatalf("bootstrap items = %#v", items)
 	}
 	if current.Metadata.MemoryBootstrapPending {
-		t.Fatal("expected bootstrap flag cleared after injection")
-	}
-}
-
-func TestNewSessionMemoryRetrievalGate(t *testing.T) {
-	current := session.NewSession("named", t.TempDir(), "test-model")
-	allowed := true
-	current.Metadata.CrossSessionMemory = &allowed
-	if !shouldRetrieveNewSessionMemory(current, true) {
-		t.Fatal("expected a new opted-in session to retrieve cross-session memory")
-	}
-	if shouldRetrieveNewSessionMemory(current, false) {
-		t.Fatal("did not expect an established session to retrieve memory")
-	}
-	current.Metadata.MemoryBootstrapPending = true
-	if !shouldRetrieveNewSessionMemory(current, false) {
-		t.Fatal("expected pending bootstrap to retrieve memory once")
-	}
-	denied := false
-	current.Metadata.CrossSessionMemory = &denied
-	if shouldRetrieveNewSessionMemory(current, true) {
-		t.Fatal("did not expect a denied session to retrieve memory")
+		t.Fatal("bootstrap pending was not cleared")
 	}
 }
 

@@ -1,6 +1,7 @@
 package unit_tests
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -20,15 +21,17 @@ func TestDefaultSystemPromptDocumentsMemoryTools(t *testing.T) {
 		"# Memory",
 		"WriteMemory",
 		"search_context",
-		"WriteMemory(source=\"session_memory\")",
-		"source=\"session_memory\"",
-		".solcode/solcode.md",
-		"not interchangeable",
-		"Core:",
-		"Archival:",
-		"Recall:",
-		"cross-session memory",
-		"local memory organizer",
+		"two distinct paths",
+		"Project memory:",
+		"Retrieval memory:",
+		"memory ID and a short summary",
+		`search_context(source="memory", id="<ID>")`,
+		"kind=rule, habit or preference",
+		"kind=fact or event remains retrieval-only",
+		"explicitly confirms",
+		"Never treat prior memory files as migrated or compatible",
+		"cross-session access",
+		"local organizer",
 	} {
 		if !strings.Contains(req.System, want) {
 			t.Fatalf("expected system prompt to document memory tools with %q, got %q", want, req.System)
@@ -36,44 +39,32 @@ func TestDefaultSystemPromptDocumentsMemoryTools(t *testing.T) {
 	}
 }
 
-func TestSessionMemoryToolsDistinguishFromGlobalMemory(t *testing.T) {
-	writeDesc := tool.NewWriteSessionMemoryTool(nil).Description()
-	for _, want := range []string{
-		"session log",
-		"WriteMemory",
-		"checkpoint turn",
-		"session id",
-		".solcode/solcode.md",
-	} {
-		if !strings.Contains(writeDesc, want) {
-			t.Fatalf("WriteSessionMemory description missing %q: %s", want, writeDesc)
+func TestMemoryToolsDescribeTwoPaths(t *testing.T) {
+	desc := tool.NewWriteMemoryTool(nil).Description()
+	for _, want := range []string{"durable semantic", "scope=project", "kind=rule, habit, or preference", "always-on project instructions", "Kind=fact or event remains searchable", "explicit user confirmation"} {
+		if !strings.Contains(desc, want) {
+			t.Fatalf("WriteMemory description omits %q: %s", want, desc)
 		}
 	}
-	readDesc := tool.NewReadSessionMemoryTool(nil).Description()
-	for _, want := range []string{
-		"ReadMemory",
-		"chronological log",
-		"newest first",
-		".solcode/solcode.md",
-		"current session",
-	} {
-		if !strings.Contains(readDesc, want) {
-			t.Fatalf("ReadSessionMemory description missing %q: %s", want, readDesc)
-		}
+	data, err := json.Marshal(tool.NewSearchContextTool(nil).InputSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "session_memory") {
+		t.Fatalf("legacy source is still advertised: %s", data)
+	}
+	if !strings.Contains(string(data), `"id"`) {
+		t.Fatalf("memory ID lookup is missing: %s", data)
 	}
 }
 
 func TestWriteMemoryDescriptionCoversWhenAndWhatToSave(t *testing.T) {
 	desc := tool.NewWriteMemoryTool(nil).Description()
 	for _, want := range []string{
-		"durable",               // what qualifies
-		"normal task-lifecycle", // proactive use
-		"before your final response",
-		"one to three focused entries",
-		"TodoWrite",       // where transient state belongs instead
-		"secrets",         // rejected content
-		"checkpoint turn", // write tags the current turn
-		"search_context",  // how entries come back
+		"durable",
+		"semantic",
+		"secrets",
+		"search_context",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Fatalf("WriteMemory description missing %q: %s", want, desc)
@@ -82,7 +73,7 @@ func TestWriteMemoryDescriptionCoversWhenAndWhatToSave(t *testing.T) {
 }
 
 func TestSearchContextDescriptionCoversWhenToLookUp(t *testing.T) {
-	desc := tool.NewSearchContextTool(nil, nil).Description()
+	desc := tool.NewSearchContextTool(nil).Description()
 	for _, want := range []string{
 		"WriteMemory",    // pairing
 		"cross-session",  // visibility rule

@@ -14,7 +14,7 @@ const WriteMemoryToolName = "WriteMemory"
 const writeMemoryMaxRunes = 1200
 
 // MemoryWriteRequest is a model-authored memory entry. The tool package stays
-// decoupled from internal/memory; the app layer maps this onto the store.
+// decoupled from gomemory; the app layer maps this onto the engine.
 type MemoryWriteRequest struct {
 	Text       string
 	Kind       string
@@ -48,7 +48,6 @@ type MemoryWriter interface {
 
 // WriteMemoryParams is the input schema for the WriteMemory tool.
 type WriteMemoryParams struct {
-	Source     string   `json:"source,omitempty"`
 	Memory     string   `json:"memory"`
 	Kind       string   `json:"kind,omitempty"`
 	Scope      string   `json:"scope,omitempty"`
@@ -58,91 +57,43 @@ type WriteMemoryParams struct {
 }
 
 var (
-	writeMemoryKinds  = []string{"fact", "preference", "constraint", "task", "workflow"}
-	writeMemoryScopes = []string{"session", "project", "global"}
+	writeMemoryKinds  = []string{"fact", "preference", "rule", "habit", "event"}
+	writeMemoryScopes = []string{"session", "project"}
 )
 
 type writeMemoryTool struct {
 	BaseTool
-	writer        MemoryWriter
-	sessionWriter SessionMemoryWriter
+	writer MemoryWriter
 }
 
-// NewWriteMemoryTool creates the model-driven memory write tool.
-func NewWriteMemoryTool(writer MemoryWriter, sessionWriter ...SessionMemoryWriter) Tool {
-	t := &writeMemoryTool{writer: writer}
-	if len(sessionWriter) > 0 {
-		t.sessionWriter = sessionWriter[0]
-	}
-	return t
+// NewWriteMemoryTool creates the model-driven semantic memory writer.
+func NewWriteMemoryTool(writer MemoryWriter) Tool {
+	return &writeMemoryTool{writer: writer}
 }
 
 func (t *writeMemoryTool) Name() string { return WriteMemoryToolName }
 
 func (t *writeMemoryTool) Description() string {
-	return `Write a durable fact or a session log through one shared entry point.
-- source="memory" (default): save one durable fact; memory storage must be enabled.
-- source="session_memory": save the session log in .solcode/solcode.md, even when durable memory is disabled. Pass the problem, outcome, verification and unfinished work in memory, and retrieval keywords in tags. Write once at session end; the runtime attaches the checkpoint turn, changed files, timestamp and session id. kind, scope and reason apply only to source="memory".
-Read entries with search_context using the same source. scope="session" still means a fact in durable storage, not the session log.
-
-For durable facts, you decide what is worth saving, and when.
-
-Use this as a normal task-lifecycle action, not only when the user explicitly
-asks you to remember something. Call it immediately after a meaningful milestone
-creates durable knowledge, and before your final response if this task produced
-such knowledge that has not already been saved.
-
-Save it as soon as you learn something that would still be true and useful in a
-future session:
-- a user preference or convention (prefers table-driven tests, replies in Chinese)
-- a project rule or invariant (never edit generated files, toolchain is pinned to Go 1.24)
-- a verified command or repository layout (build: go build ./cmd/solcode; tests live in unit_tests/)
-- a non-obvious decision, together with the reason it was made
-- a recurring failure and its fix, or a reusable workflow
-
-For substantial tasks, one to three focused entries are usually appropriate; do
-not wait until the context is being compacted.
-
-Do not save:
-- transient state or in-flight steps of the current task (use TodoWrite)
-- anything a quick read of the repo already makes obvious
-- secrets, tokens, credentials, or personal data (these are rejected)
-- code, diffs, logs, or transcript text; save the conclusion instead
-
-How to write the entry:
-- one or two plain sentences that stand on their own, with no pronouns pointing back
-  at this conversation
-- state the fact, not the story of how you found it
-- to fix something remembered wrong, just save the corrected statement
-
-Saving twice is safe: each WriteMemory call stores its own entry (duplicates are
-kept), tagged with the current checkpoint turn when one is open. Entries are read
-back with search_context(source="memory"), and sessions that enabled cross-session memory also get the
-relevant ones injected automatically at start.`
+	return `Write one concise durable semantic memory or completed event. With scope=project, kind=rule, habit, or preference becomes always-on project instructions on the next user turn; use these only for user-established conventions. Kind=fact or event remains searchable reference memory; scope=session stays private to this session. Do not store secrets, raw code, diffs, logs, or transient todos. Session working state and episodic history are recorded automatically. Reusable procedures require explicit user confirmation through /memory save-procedure <text>. Read memories with search_context.`
 }
 
 func (t *writeMemoryTool) InputSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"source": map[string]any{
-				"type":        "string",
-				"enum":        []string{"memory", "session_memory"},
-				"description": "Destination: memory for a durable fact (default), session_memory for this session log. Separate from scope.",
-			},
 			"memory": map[string]any{
 				"type":        "string",
-				"description": "A durable fact (max 1200 characters), or session log with problem, status, validation and unfinished work (max 2000 characters). Complete sentences; no secrets or raw transcript.",
+				"description": "One durable fact, project rule/habit/preference, or completed event (max 1200 characters). Complete sentence; no secrets, raw transcript, or procedure.",
 			},
 			"kind": map[string]any{
 				"type":        "string",
 				"enum":        writeMemoryKinds,
-				"description": "What sort of knowledge this is. Defaults to fact.",
+				"description": "rule/habit/preference with project scope enters the system prompt; fact/event stays retrieval-only. Defaults to fact.",
 			},
 			"scope": map[string]any{
 				"type":        "string",
 				"enum":        writeMemoryScopes,
-				"description": "project (this repo, default), global (applies everywhere), session (only this session).",
+				"description": "project (default) or session (only this session).",
 			},
 			"tags": map[string]any{
 				"type":        "array",
@@ -165,27 +116,13 @@ func (t *writeMemoryTool) InputSchema() map[string]any {
 func (t *writeMemoryTool) IsDestructive(_ json.RawMessage) bool { return false }
 func (t *writeMemoryTool) IsReadOnly(_ json.RawMessage) bool    { return false }
 
-// Memory writes touch a shared JSON store, so keep them serialized.
+// Keep model-authored writes serialized with other memory operations.
 func (t *writeMemoryTool) IsConcurrencySafe(_ json.RawMessage) bool { return false }
 
 func (t *writeMemoryTool) Invoke(ctx context.Context, uctx *UseContext, input json.RawMessage) (*ContentBlock, error) {
 	var params WriteMemoryParams
 	if err := json.Unmarshal(input, &params); err != nil {
 		return ErrorResult("invalid parameters: " + err.Error()), nil
-	}
-	source, err := normalizeEnumValue(params.Source, []string{"memory", "session_memory"}, "memory", "source")
-	if err != nil {
-		return ErrorResult(err.Error()), nil
-	}
-	if source == "session_memory" {
-		if params.Kind != "" || params.Scope != "" || params.Reason != "" {
-			return ErrorResult("kind, scope and reason apply only to source=memory"), nil
-		}
-		payload, err := json.Marshal(WriteSessionMemoryParams{Summary: params.Memory, Keywords: params.Tags, Importance: params.Importance})
-		if err != nil {
-			return ErrorResult("invalid session memory parameters: " + err.Error()), nil
-		}
-		return NewWriteSessionMemoryTool(t.sessionWriter).Invoke(ctx, uctx, payload)
 	}
 	if t.writer == nil {
 		return ErrorResult("memory is not enabled for this session"), nil

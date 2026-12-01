@@ -71,6 +71,7 @@ func slashHelpText() string {
 		"/effort — select thinking effort via dialog",
 		"/sessions — list saved sessions",
 		"/compact — compact the current session now",
+		"/memory save-procedure <text> — save a reusable procedure",
 		"/checkpoints — list code checkpoints for the current session",
 		"/checkpoint-name <name> [turn] — label a checkpoint (default: newest)",
 		"/rewind <turn|name> — restore workspace files to a previous turn (code only)",
@@ -221,6 +222,12 @@ func (m *Model) handleSlashCommand(input string) (bool, tea.Cmd) {
 			m.loadingStart = time.Now()
 			m.refreshViewport()
 			return true, tea.Batch(m.slashAsyncHandler(cmd.Name, cmd.Args), m.nextSpinnerTick())
+		}
+	case "memory":
+		if m.slashHandler == nil {
+			m.appendCommandResult("/memory is not available in this session.")
+		} else {
+			m.appendCommandResult(m.slashHandler(cmd.Name, cmd.Args))
 		}
 	case "workflows":
 		if m.slashHandler == nil {
@@ -417,6 +424,7 @@ var builtinCommands = map[string]bool{
 	"effort":          true,
 	"sessions":        true,
 	"compact":         true,
+	"memory":          true,
 	"checkpoints":     true,
 	"checkpoint-name": true,
 	"rewind":          true,

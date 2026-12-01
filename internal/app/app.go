@@ -13,17 +13,17 @@ import (
 	"unicode"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	gomemory "github.com/solosw/gomemory"
 	"github.com/solosw/solcode/internal/agent"
 	"github.com/solosw/solcode/internal/agentsession"
 	cpanthropic "github.com/solosw/solcode/internal/anthropic"
 	"github.com/solosw/solcode/internal/changegraph"
 	"github.com/solosw/solcode/internal/config"
-	"github.com/solosw/solcode/internal/embedding"
 	"github.com/solosw/solcode/internal/engine"
 	"github.com/solosw/solcode/internal/hook"
 	"github.com/solosw/solcode/internal/lsp"
 	"github.com/solosw/solcode/internal/mcp"
-	"github.com/solosw/solcode/internal/memory"
+	memorymodel "github.com/solosw/solcode/internal/memory"
 	contextmessage "github.com/solosw/solcode/internal/message"
 	"github.com/solosw/solcode/internal/permission"
 	"github.com/solosw/solcode/internal/sandbox"
@@ -35,18 +35,15 @@ import (
 )
 
 type App struct {
-	Config        config.Config
-	Client        *cpanthropic.Client
-	Tools         *tool.Registry
-	Hooks         *hook.Runtime
-	Permissions   *permission.Service
-	Engine        *engine.Engine
-	Coordinator   *agent.Coordinator
-	Sessions      *session.Manager
-	MemoryStore   *memory.FileStore
-	MemoryManager *memory.Manager
-	// EmbeddingStore holds the optional chromem index for durable memories.
-	EmbeddingStore *embedding.Store
+	Config      config.Config
+	Client      *cpanthropic.Client
+	Tools       *tool.Registry
+	Hooks       *hook.Runtime
+	Permissions *permission.Service
+	Engine      *engine.Engine
+	Coordinator *agent.Coordinator
+	Sessions    *session.Manager
+	memory      *memoryRuntime
 	// organizer is the optional local GGUF memory organizer (Letta archival writer).
 	organizer        *organizerRuntime
 	SkillRegistry    *skill.Registry
@@ -258,8 +255,6 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 		Hooks:            runtime,
 		Permissions:      permissions,
 		Sessions:         nil, // filled below when enabled
-		MemoryStore:      nil,
-		MemoryManager:    nil,
 		SkillRegistry:    skillRegistry,
 		WorkflowRegistry: loadWorkflows(cfg),
 		MCPRegistry:      mcpRegistry,
@@ -331,42 +326,10 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 		application.Sessions = session.NewManager(session.NewFileStore(cfg.Session.Dir), session.SessionID(cfg.Session.DefaultSession))
 	}
 	if cfg.Memory.Enabled {
-		memoryStore := memory.NewFileStore(cfg.Memory.Dir)
-		memoryModel := memoryModelName(cfg)
-		application.MemoryStore = memoryStore
-		// The chat-model judge asks an LLM to emit JSON and parses the text,
-		// which fails on any stray prose. When Jev is available its typed
-		// questions replace that path; otherwise the existing judge stays.
-		judge := memory.Judge(memory.AnthropicJudge{Client: client, Model: memoryModel})
-		extractor := memory.Extractor(memory.AnthropicExtractor{Client: client, Model: memoryModel})
-		if jevJudge := jev.memoryJudge(); jevJudge != nil {
-			judge = jevJudge
-			extractor = jev.memoryExtractor()
+		application.memory, err = openMemoryRuntime(context.Background(), cfg)
+		if err != nil {
+			return nil, err
 		}
-		application.MemoryManager = memory.NewManagerWithExtractor(
-			memoryStore,
-			memory.DefaultGate{},
-			judge,
-			extractor,
-		).WithLifecycle(memory.Lifecycle{Config: memory.LifecycleConfig{
-			M1TTL:                    time.Duration(cfg.Memory.TierM1TTLHours) * time.Hour,
-			M2TTL:                    time.Duration(cfg.Memory.TierM2TTLHours) * time.Hour,
-			PromotionAccessThreshold: cfg.Memory.PromotionAccessThreshold,
-			PromotionConfidence:      cfg.Memory.PromotionConfidence,
-		}}).WithRetrievalBudget(cfg.Memory.RetrievalM2Limit, cfg.Memory.RetrievalM3Limit, cfg.Memory.RetrievalM4Limit, cfg.Memory.RetrievalM5Limit)
-		if cfg.EmbeddingEnabled() {
-			if embStore, err := openEmbeddingStore(cfg); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: embedding disabled: %v\n", err)
-			} else if embStore != nil {
-				application.EmbeddingStore = embStore
-				application.MemoryManager.WithVectorIndex(embStore)
-			}
-		}
-		if jev != nil && jev.decider != nil && jev.decider.Enabled() {
-			application.MemoryManager.WithDecider(jev.decider)
-		}
-		// Keep legacy read execution for existing calls; model discovery uses search_context.
-		// Write tools are hidden when the organizer owns archival writes.
 		registry.Register(tool.NewReadMemoryTool(application))
 	}
 	registry.Register(tool.NewReadObservationTool(application)) // legacy execution only; hidden from the model
@@ -374,11 +337,9 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 	if cfg.Memory.Enabled {
 		contextMemory = application
 	}
-	for _, contextTool := range tool.ContextTools(contextMemory, application) {
+	for _, contextTool := range tool.ContextTools(contextMemory) {
 		registry.Register(contextTool)
 	}
-	// Legacy session recall execution; reads are exposed through search_context.
-	registry.Register(tool.NewReadSessionMemoryTool(application))
 	registerMemoryWriters(registry, application, cfg)
 	if cfg.OrganizerEnabled() {
 		application.organizer = newOrganizerRuntime(cfg)
@@ -482,24 +443,6 @@ func (a *App) bindUsageSession(s *session.Session) func() {
 	}
 }
 
-func openEmbeddingStore(cfg config.Config) (*embedding.Store, error) {
-	if !cfg.EmbeddingEnabled() {
-		return nil, nil
-	}
-	provider, err := embedding.NewProvider(embedding.Options{
-		Config: cfg.Memory.Embedding,
-	})
-	if err != nil {
-		return nil, err
-	}
-	store, err := embedding.OpenStore(cfg.Memory.Embedding.Dir, provider)
-	if err != nil {
-		_ = provider.Close()
-		return nil, err
-	}
-	return store, nil
-}
-
 func openChangeGraph(cfg config.Config) (*changegraph.Store, error) {
 	if !cfg.KnowledgeGraph.Enabled {
 		return nil, nil
@@ -535,6 +478,12 @@ func (a *App) Close() error {
 			firstErr = err
 		}
 	}
+	if a.memory != nil {
+		if err := a.memory.close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		a.memory = nil
+	}
 	if a.lspManager != nil {
 		_ = a.lspManager.Close()
 	}
@@ -551,12 +500,6 @@ func (a *App) Close() error {
 		if err := a.ChangeGraph.Close(); firstErr == nil {
 			firstErr = err
 		}
-	}
-	if a.EmbeddingStore != nil {
-		if err := a.EmbeddingStore.Close(); firstErr == nil {
-			firstErr = err
-		}
-		a.EmbeddingStore = nil
 	}
 	if a.organizer != nil {
 		if err := a.organizer.Close(); firstErr == nil {
@@ -628,8 +571,14 @@ func (a *App) SwitchModel(cfg config.Config) error {
 	if a == nil {
 		return fmt.Errorf("app is nil")
 	}
+	previousConfig := a.Config
+	if memoryConfigurationChanged(previousConfig, cfg) {
+		if err := a.ReloadFeatures(cfg, nil); err != nil {
+			return err
+		}
+	}
 	client := a.Client
-	if cfg.APIKey != a.Config.APIKey || cfg.BaseURL != a.Config.BaseURL || cpanthropic.NormalizeFormat(cfg.APIFormat) != a.Client.Format() {
+	if cfg.APIKey != previousConfig.APIKey || cfg.BaseURL != previousConfig.BaseURL || cpanthropic.NormalizeFormat(cfg.APIFormat) != a.Client.Format() {
 		client = cpanthropic.NewClient(cpanthropic.Options{APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Format: cfg.APIFormat})
 	}
 	if cfg.Memory.Organizer != a.Config.Memory.Organizer {
@@ -638,20 +587,6 @@ func (a *App) SwitchModel(cfg config.Config) error {
 	a.Config = cfg
 	a.Permissions.SetBypassSubagents(cfg.Permissions.BypassSubagents)
 	a.Client = client
-	if a.MemoryStore != nil && cfg.Memory.Enabled {
-		memoryModel := memoryModelName(cfg)
-		a.MemoryManager = memory.NewManagerWithExtractor(
-			a.MemoryStore,
-			memory.DefaultGate{},
-			memory.AnthropicJudge{Client: client, Model: memoryModel},
-			memory.AnthropicExtractor{Client: client, Model: memoryModel},
-		).WithLifecycle(memory.Lifecycle{Config: memory.LifecycleConfig{
-			M1TTL:                    time.Duration(cfg.Memory.TierM1TTLHours) * time.Hour,
-			M2TTL:                    time.Duration(cfg.Memory.TierM2TTLHours) * time.Hour,
-			PromotionAccessThreshold: cfg.Memory.PromotionAccessThreshold,
-			PromotionConfidence:      cfg.Memory.PromotionConfidence,
-		}}).WithRetrievalBudget(cfg.Memory.RetrievalM2Limit, cfg.Memory.RetrievalM3Limit, cfg.Memory.RetrievalM4Limit, cfg.Memory.RetrievalM5Limit)
-	}
 	ec := engineConfig(cfg, client, a.Hooks, a.Tools, a.Permissions, a.onTextDelta, a.onThinkingDelta, a.onToolStart, a.onToolDone, a.emitUsage, a.onStatus, a.onAgentProgress, a.onAskUser, a.textFileSystem, a.queuedPrompts, newFileChangeRecorder(a.ChangeGraph), a.captureCheckpoint, a.uncaptureCheckpoint, a.listCheckpointPaths, a.fingerprintBaseline, a.compactMessagesMidRun)
 	a.configureContextCompression(&ec)
 	ec.TerminalRunner = a.terminalRunner
@@ -669,6 +604,22 @@ func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) er
 	if mcpFactory == nil {
 		mcpFactory = a.mcpFactory
 	}
+	updatedMemory := a.memory
+	if memoryConfigurationChanged(a.Config, cfg) || (cfg.Memory.Enabled && updatedMemory == nil) {
+		updatedMemory = nil
+		if cfg.Memory.Enabled {
+			var err error
+			updatedMemory, err = openMemoryRuntime(context.Background(), cfg)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	defer func() {
+		if updatedMemory != nil && updatedMemory != a.memory {
+			_ = updatedMemory.close()
+		}
+	}()
 	registry, skillRegistry, mcpRegistry, lspManager, err := buildToolState(cfg, mcpFactory)
 	if err != nil {
 		return err
@@ -690,6 +641,10 @@ func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) er
 		_ = a.ChangeGraph.Close()
 	}
 	a.reloadOrganizer(cfg)
+	if a.memory != updatedMemory {
+		_ = a.memory.close()
+		a.memory = updatedMemory
+	}
 	a.Config = cfg
 	a.Permissions.SetBypassSubagents(cfg.Permissions.BypassSubagents)
 	a.Tools = registry
@@ -724,39 +679,13 @@ func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) er
 		tool.ConfigureWebSearchScreening(registry, jev.decider, jev.routeConfidence())
 	}
 	if cfg.Memory.Enabled {
-		if a.MemoryStore == nil {
-			a.MemoryStore = memory.NewFileStore(cfg.Memory.Dir)
-		}
-		memoryModel := memoryModelName(cfg)
-		// Keep the same judge/extractor preference as startup: Jev's typed
-		// questions when available, the chat-model judge otherwise.
-		judge := memory.Judge(memory.AnthropicJudge{Client: a.Client, Model: memoryModel})
-		extractor := memory.Extractor(memory.AnthropicExtractor{Client: a.Client, Model: memoryModel})
-		if jevJudge := jev.memoryJudge(); jevJudge != nil {
-			judge = jevJudge
-			extractor = jev.memoryExtractor()
-		}
-		a.MemoryManager = memory.NewManagerWithExtractor(
-			a.MemoryStore,
-			memory.DefaultGate{},
-			judge,
-			extractor,
-		).WithLifecycle(memory.Lifecycle{Config: memory.LifecycleConfig{
-			M1TTL:                    time.Duration(cfg.Memory.TierM1TTLHours) * time.Hour,
-			M2TTL:                    time.Duration(cfg.Memory.TierM2TTLHours) * time.Hour,
-			PromotionAccessThreshold: cfg.Memory.PromotionAccessThreshold,
-			PromotionConfidence:      cfg.Memory.PromotionConfidence,
-		}}).WithRetrievalBudget(cfg.Memory.RetrievalM2Limit, cfg.Memory.RetrievalM3Limit, cfg.Memory.RetrievalM4Limit, cfg.Memory.RetrievalM5Limit)
 		registry.Register(tool.NewReadMemoryTool(a))
-	} else {
-		a.MemoryManager = nil
 	}
 	var contextMemory tool.MemoryReader
 	if cfg.Memory.Enabled {
 		contextMemory = a
 	}
-	registry.Register(tool.ContextTools(contextMemory, a)...)
-	registry.Register(tool.NewReadSessionMemoryTool(a)) // legacy execution only
+	registry.Register(tool.ContextTools(contextMemory)...)
 	registerMemoryWriters(registry, a, cfg)
 	engineCfg := engineConfig(cfg, a.Client, a.Hooks, a.Tools, a.Permissions, a.onTextDelta, a.onThinkingDelta, a.onToolStart, a.onToolDone, a.emitUsage, a.onStatus, a.onAgentProgress, a.onAskUser, a.textFileSystem, a.queuedPrompts, newFileChangeRecorder(a.ChangeGraph), a.captureCheckpoint, a.uncaptureCheckpoint, a.listCheckpointPaths, a.fingerprintBaseline, a.compactMessagesMidRun)
 	a.configureContextCompression(&engineCfg)
@@ -914,8 +843,13 @@ func (a *App) runPrompt(ctx context.Context, sessionID, prompt, workDir string, 
 		AllowedTools: []string{},
 		MaxTurns:     maxTurns,
 	}
+	projectMemory, err := a.projectMemoryContext(ctx, workDir)
+	if err != nil {
+		return agent.AgentResult{}, fmt.Errorf("project memory: %w", err)
+	}
+	current := session.NewSession(session.SessionID(sessionID), workDir, a.Config.Model)
 	return a.runMainAgent(ctx, func() agent.AgentResult {
-		return a.Engine.RunWithHistory(ctx, engine.RunRequest{AgentConfig: cfg, SessionID: sessionID}).AgentResult
+		return a.Engine.RunWithHistory(ctx, engine.RunRequest{AgentConfig: cfg, SessionID: sessionID, ProjectMemory: projectMemory, RefreshMemory: a.memoryRefresh(current)}).AgentResult
 	}), nil
 }
 
@@ -956,7 +890,7 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 		result, err := a.runPrompt(ctx, sessionID, prompt, workDir, maxTurns)
 		return result, err
 	}
-	current, newSession, err := a.Sessions.LoadOrCreateWithStatus(ctx, session.SessionID(sessionID), workDir, a.Config.Model)
+	current, _, err := a.Sessions.LoadOrCreateWithStatus(ctx, session.SessionID(sessionID), workDir, a.Config.Model)
 	if err != nil {
 		return agent.AgentResult{}, fmt.Errorf("load session: %w", err)
 	}
@@ -970,7 +904,8 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 		}
 	}
 	observe, _ := ctx.Value(sessionPromptObserverKey{}).(func(int, sdk.MessageParam) error)
-	memoryContext, err := a.retrieveNewSessionMemoryContext(ctx, prompt, current, newSession)
+	projectMemory, err := a.projectMemoryContext(ctx, workDir)
+	current.Metadata.MemoryBootstrapPending = false
 	if err != nil {
 		userMessage := sdk.NewUserMessage(sdk.NewTextBlock(prompt))
 		if observe != nil {
@@ -1019,7 +954,8 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 				return nil
 			},
 			SessionSummary:   sessionSummaryForRequest(current),
-			MemoryContext:    memoryContext,
+			ProjectMemory:    projectMemory,
+			RefreshMemory:    a.memoryRefresh(current),
 			ProjectKnowledge: projectKnowledge,
 		})
 	})
@@ -1034,12 +970,11 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 			current.Summary = summary
 		}
 	}
-	if result.AgentResult.Error == "" && a.Config.Memory.Enabled {
-		a.rememberExplicitMemory(ctx, prompt, sessionID)
+	if result.AgentResult.Error == "" {
+		if err := a.rememberCompletedTurn(context.WithoutCancel(ctx), current, prompt, result.AgentResult.Output); err != nil {
+			a.recordCompactEvent("gomemory_turn_write_failed", map[string]any{"session_id": sessionID, "error": err.Error()})
+		}
 	}
-	// Persist a per-turn session-memory snapshot (todolist + pruned files) after
-	// the main agent finishes. Failures inside are logged and ignored.
-	a.recordTurnSessionMemory(context.WithoutCancel(ctx), sessionID, workDir, prompt, result.AgentResult.Output)
 	// Local organizer: summarize + archive durable facts after a clean prompt
 	// end. Cancel / interrupt / agent error skip this; compact still organizes
 	// separately so both paths may run (near-dupe merge keeps archival clean).
@@ -1144,211 +1079,16 @@ func activeTodos(path string) []tool.TodoItem {
 	return out
 }
 
-// retrieveNewSessionMemoryContext injects Letta-style core memory.
-//
-//   - New-session / bootstrap (cross-session opt-in): core + beliefs + archival
-//     hits on the user prompt (full bootstrap).
-//   - Ordinary turns: a *lightweight* core + current-beliefs block only (small
-//     token budget). Full archival recall stays on ReadMemory so the stable
-//     system prefix is not rewritten and prompt-cache stays warm.
-func (a *App) retrieveNewSessionMemoryContext(ctx context.Context, prompt string, current *session.Session, newSession bool) ([]engine.ContextItem, error) {
+// retrieveNewSessionMemoryContext recalls authorized Gomemory layers on each turn.
+func (a *App) retrieveNewSessionMemoryContext(ctx context.Context, prompt string, current *session.Session, _ bool) ([]engine.ContextItem, error) {
 	if current == nil {
 		return nil, nil
 	}
-	pending := current.Metadata.MemoryBootstrapPending
-	if pending {
-		current.Metadata.MemoryBootstrapPending = false
-	}
-	if a == nil || a.MemoryManager == nil || !a.Config.Memory.Enabled {
+	current.Metadata.MemoryBootstrapPending = false
+	if a == nil || a.memory == nil || !a.Config.Memory.Enabled {
 		return nil, nil
 	}
-
-	bootstrap := shouldRetrieveNewSessionMemory(current, newSession) || pending
-	// Ordinary turns still get a tiny always-on core/beliefs injection.
-	// Bootstrap keeps the fuller archival fill below.
-	if !bootstrap {
-		return a.retrieveTurnCoreMemoryContext(ctx, current, prompt)
-	}
-
-	sessionID := string(current.Metadata.ID)
-	allowCross := sessionAllowsCrossSessionMemory(current)
-	limit := a.Config.Memory.RetrievalLimit
-	if limit <= 0 {
-		limit = 8
-	}
-
-	// Core blocks first (always-on preferences/constraints).
-	all, err := a.MemoryManager.Store.List(ctx)
-	if err != nil {
-		return nil, err
-	}
-	filtered := filterMemoryItemsForSession(all, sessionID, allowCross)
-	blocks := memory.SelectCoreBlocks(filtered, memory.CoreSelectionOptions{
-		SessionID:     sessionID,
-		MaxTotalItems: minInt(limit, 6),
-	})
-	items := memory.CoreItems(blocks)
-
-	// Fill remaining budget with hybrid archival retrieval on the user prompt.
-	remaining := limit - len(items)
-	if remaining > 0 && strings.TrimSpace(prompt) != "" {
-		retrieved, rerr := a.MemoryManager.Retrieve(ctx, prompt, sessionID, allowCross, remaining+4)
-		if rerr != nil {
-			return nil, rerr
-		}
-		seen := map[string]bool{}
-		for _, item := range items {
-			seen[item.ID] = true
-		}
-		for _, item := range retrieved {
-			if seen[item.ID] || memory.IsCoreCandidate(item) {
-				continue
-			}
-			seen[item.ID] = true
-			items = append(items, item)
-			if len(items) >= limit {
-				break
-			}
-		}
-	}
-
-	// Reinforce accessed memories (MemGPT touch on recall).
-	for _, item := range items {
-		_ = a.MemoryManager.Store.Touch(ctx, item)
-	}
-
-	// Prefer a labeled core block, then archival hits that are not already core.
-	coreIDs := map[string]bool{}
-	for _, it := range memory.CoreItems(blocks) {
-		coreIDs[it.ID] = true
-	}
-	archival := make([]memory.Item, 0, len(items))
-	for _, item := range items {
-		if coreIDs[item.ID] {
-			continue
-		}
-		archival = append(archival, item)
-	}
-	out := a.memoryContextFromItems(ctx, archival)
-	out = append(memoryCoreBeliefContextItems(filtered, sessionID, limit), out...)
-	return out, nil
-}
-
-// retrieveTurnCoreMemoryContext is the per-turn lightweight injection: a few
-// core preference/constraint lines plus the current one-per-topic belief set.
-// No archival Retrieve, no Touch storms — cheap and cache-friendly.
-func (a *App) retrieveTurnCoreMemoryContext(ctx context.Context, current *session.Session, prompt string) ([]engine.ContextItem, error) {
-	if a == nil || a.MemoryManager == nil || current == nil || a.MemoryManager.Store == nil {
-		return nil, nil
-	}
-	sessionID := string(current.Metadata.ID)
-	allowCross := sessionAllowsCrossSessionMemory(current)
-	all, err := a.MemoryManager.Store.List(ctx)
-	if err != nil {
-		return nil, err
-	}
-	filtered := filterMemoryItemsForSession(all, sessionID, allowCross)
-	if len(filtered) == 0 {
-		return nil, nil
-	}
-	// Cap turn-level injection tightly so ordinary turns stay cheap.
-	const turnCoreMax = 4
-	const turnBeliefMax = 4
-	_ = prompt // reserved for future prompt-conditioned belief ranking
-	return memoryCoreBeliefContextItems(filtered, sessionID, turnCoreMax+turnBeliefMax), nil
-}
-
-func filterMemoryItemsForSession(all []memory.Item, sessionID string, allowCross bool) []memory.Item {
-	filtered := make([]memory.Item, 0, len(all))
-	for _, item := range all {
-		if !allowCross && item.SourceSessionID != "" && item.SourceSessionID != sessionID {
-			continue
-		}
-		filtered = append(filtered, item)
-	}
-	return filtered
-}
-
-// memoryCoreBeliefContextItems builds the ordered [core, beliefs] context
-// blocks used by both bootstrap and turn-level injection.
-func memoryCoreBeliefContextItems(filtered []memory.Item, sessionID string, budget int) []engine.ContextItem {
-	if budget <= 0 {
-		budget = 6
-	}
-	coreBudget := minInt(budget, 4)
-	beliefBudget := minInt(budget, 4)
-	blocks := memory.SelectCoreBlocks(filtered, memory.CoreSelectionOptions{
-		SessionID:     sessionID,
-		MaxTotalItems: coreBudget,
-	})
-	var out []engine.ContextItem
-	if beliefs := memory.SelectCurrentBeliefs(filtered, beliefBudget); len(beliefs) > 0 {
-		if text := memory.FormatCurrentBeliefs(beliefs); text != "" {
-			out = append(out, engine.ContextItem{
-				Title:      "beliefs",
-				Content:    text,
-				Source:     "beliefs",
-				Importance: 0.95,
-			})
-		}
-	}
-	if core := memory.FormatCoreBlocks(blocks); core != "" {
-		out = append([]engine.ContextItem{{
-			Title:      "core",
-			Content:    core,
-			Source:     "core",
-			Importance: 1,
-		}}, out...)
-	}
-	return out
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func (a *App) memoryContextFromItems(_ context.Context, items []memory.Item) []engine.ContextItem {
-	out := make([]engine.ContextItem, 0, len(items))
-	for _, item := range items {
-		content := summarizeMemoryItemText(item)
-		if content == "" {
-			continue
-		}
-		title := strings.TrimSpace(string(item.Kind))
-		if item.Scope != "" {
-			if title != "" {
-				title += "/"
-			}
-			title += string(item.Scope)
-		}
-		out = append(out, engine.ContextItem{
-			Title:      title,
-			Content:    content,
-			Source:     string(item.Tier),
-			Importance: item.Importance,
-		})
-	}
-	return out
-}
-
-func (a *App) rememberExplicitMemory(ctx context.Context, prompt, sessionID string) {
-	if a == nil || a.MemoryManager == nil || !a.Config.Memory.Enabled {
-		return
-	}
-	text, ok := memory.ExplicitMemoryFromPrompt(prompt)
-	if !ok {
-		return
-	}
-	existingSummary := ""
-	if a.Sessions != nil {
-		if current, err := a.Sessions.LoadOrCreate(ctx, session.SessionID(sessionID), a.Config.WorkDir, a.Config.Model); err == nil && current != nil {
-			existingSummary = current.Summary
-		}
-	}
-	_, _, _ = a.MemoryManager.RememberExplicit(ctx, text, sessionID, a.Config.WorkDir, existingSummary)
+	return a.retrieveGomemoryContext(ctx, prompt, current)
 }
 
 func (a *App) shouldRefreshMemorySummary(ctx context.Context, current *session.Session) bool {
@@ -1975,9 +1715,7 @@ func (a *App) rememberCompactedSession(ctx context.Context, current *session.Ses
 		return nil
 	}
 
-	// Letta/MemGPT archival path: when the local organizer is enabled it owns
-	// session-end extraction asynchronously. Legacy tool-trace / chat extractor
-	// still runs when the organizer is off or memory is enabled as a fallback.
+	// The organizer resolves reusable facts asynchronously from the compacted transcript.
 	if a.Config.OrganizerEnabled() {
 		transcript := result.OriginalTranscript
 		if strings.TrimSpace(transcript) == "" {
@@ -1986,104 +1724,25 @@ func (a *App) rememberCompactedSession(ctx context.Context, current *session.Ses
 		a.runOrganizerAfterCompact(ctx, current, previousSummary, nextSummary, transcript)
 	}
 
-	if a.MemoryManager == nil || !a.Config.Memory.Enabled {
+	if a.memory == nil || !a.Config.Memory.Enabled {
 		return nil
 	}
-
-	// When organizer is on, skip the chat-provider extractor to honor the
-	// "no remote fallback for memory organization" rule; keep deterministic
-	// tool-trace extraction only (Extractor left nil path still stores traces).
-	var extractErr error
-	if a.Config.OrganizerEnabled() {
-		// Tool-trace only: temporarily ignore AI extractor by using a shallow copy path.
-		extractErr = a.rememberCompactedToolTraceOnly(ctx, current, previousSummary, nextSummary, result, estimatedTokens)
-	} else {
-		_, extractErr = a.MemoryManager.RememberExtracted(ctx, memory.ExtractionInput{
-			SourceSessionID:     string(current.Metadata.ID),
-			WorkDir:             current.Metadata.WorkDir,
-			PreviousSummary:     previousSummary,
-			NewSummary:          nextSummary,
-			Transcript:          result.OriginalTranscript,
-			OriginalTranscript:  result.OriginalTranscript,
-			CompactedTranscript: result.CompactedTranscript,
-			RetainedTranscript:  result.RetainedTranscript,
-			DiscardedTranscript: result.DiscardedTranscript,
-			TriggerReason:       "compaction",
-			EstimatedTokens:     estimatedTokens,
-		})
+	workDir := current.Metadata.WorkDir
+	if workDir == "" {
+		workDir = a.Config.WorkDir
 	}
-	if cerr := a.MemoryManager.Consolidate(ctx); cerr != nil && extractErr == nil {
-		extractErr = cerr
+	text := strings.TrimSpace(nextSummary)
+	if text == "" {
+		text = strings.TrimSpace(result.RetainedTranscript)
 	}
-	return extractErr
-}
-
-// rememberCompactedToolTraceOnly stores deterministic tool-trace memories from
-// a compaction without calling the chat-provider Extractor (used when the
-// local organizer owns LLM extraction).
-func (a *App) rememberCompactedToolTraceOnly(ctx context.Context, current *session.Session, previousSummary, nextSummary string, result session.CompactResult, estimatedTokens int) error {
-	if a == nil || current == nil || a.MemoryManager == nil {
+	if text == "" || memorymodel.LooksSensitive(text) {
 		return nil
 	}
-	// Swap extractor out for this call so only tool-trace heuristics run.
-	mgr := a.MemoryManager
-	prev := mgr.Extractor
-	mgr.Extractor = nil
-	defer func() { mgr.Extractor = prev }()
-	_, err := mgr.RememberExtracted(ctx, memory.ExtractionInput{
-		SourceSessionID:     string(current.Metadata.ID),
-		WorkDir:             current.Metadata.WorkDir,
-		PreviousSummary:     previousSummary,
-		NewSummary:          nextSummary,
-		Transcript:          result.OriginalTranscript,
-		OriginalTranscript:  result.OriginalTranscript,
-		CompactedTranscript: result.CompactedTranscript,
-		RetainedTranscript:  result.RetainedTranscript,
-		DiscardedTranscript: result.DiscardedTranscript,
-		TriggerReason:       "compaction+organizer",
-		EstimatedTokens:     estimatedTokens,
-	})
+	_, err := a.memory.remember(ctx, episodicLayer, a.memory.scope(workDir, string(current.Metadata.ID), episodicLayer), gomemory.KindSummary, text, nil, []gomemory.SourceRef{{ID: string(current.Metadata.ID), Role: "compaction"}})
 	return err
 }
 
-func (a *App) extractSessionMemories(ctx context.Context, current *session.Session, reason string) ([]memory.Item, error) {
-	if a == nil || current == nil || a.MemoryManager == nil || !a.Config.Memory.Enabled {
-		return nil, nil
-	}
-	transcript := session.Transcript(contextmessage.WithoutDynamicContext(session.StripEphemeralContextMessages(current.CopyMessages())))
-	if strings.TrimSpace(transcript) == "" {
-		return nil, nil
-	}
-	previousSummary := sanitizeLoadedSessionSummary(current.Summary)
-	current.Summary = previousSummary
-	estimated := a.estimateSessionContextTokens(ctx, current)
-	items, err := a.MemoryManager.RememberExtracted(ctx, memory.ExtractionInput{
-		SourceSessionID:     string(current.Metadata.ID),
-		WorkDir:             current.Metadata.WorkDir,
-		PreviousSummary:     previousSummary,
-		NewSummary:          previousSummary,
-		Transcript:          transcript,
-		OriginalTranscript:  transcript,
-		CompactedTranscript: transcript,
-		RetainedTranscript:  transcript,
-		DiscardedTranscript: "",
-		TriggerReason:       reason,
-		EstimatedTokens:     estimated,
-	})
-	if err != nil {
-		return nil, err
-	}
-	current.Summary = summarizeForContext(transcript, previousSummary, items)
-	a.recordCompactEvent("memory_extract_succeeded", map[string]any{
-		"session_id":       string(current.Metadata.ID),
-		"items":            len(items),
-		"reason":           reason,
-		"estimated_tokens": estimated,
-	})
-	return items, nil
-}
-
-func summarizeForContext(transcript, previous string, items []memory.Item) string {
+func summarizeForContext(transcript, previous string, items []gomemory.Memory) string {
 	transcript = strings.TrimSpace(transcript)
 	previous = strings.TrimSpace(previous)
 	if transcript == "" {
@@ -2174,7 +1833,7 @@ func summarizeForContext(transcript, previous string, items []memory.Item) strin
 	return strings.TrimSpace(strings.Join(sections, "\n\n"))
 }
 
-func structuredSummaryFromItems(previous string, items []memory.Item) string {
+func structuredSummaryFromItems(previous string, items []gomemory.Memory) string {
 	priority := prioritizeMemoryItems(items)
 	previous = compactPreviousSummary(previous)
 	priorHints := sanitizeSummaryOutputLines(compactPreviousSummaryLines(previous), false, false)
@@ -2206,21 +1865,21 @@ func structuredSummaryFromItems(previous string, items []memory.Item) string {
 }
 
 type prioritizedMemorySummary struct {
-	current     []memory.Item
-	constraints []memory.Item
-	workflows   []memory.Item
-	facts       []memory.Item
+	current     []gomemory.Memory
+	constraints []gomemory.Memory
+	workflows   []gomemory.Memory
+	facts       []gomemory.Memory
 }
 
-func prioritizeMemoryItems(items []memory.Item) prioritizedMemorySummary {
+func prioritizeMemoryItems(items []gomemory.Memory) prioritizedMemorySummary {
 	var out prioritizedMemorySummary
 	for _, item := range items {
 		switch item.Kind {
-		case memory.KindTask:
+		case gomemory.KindEvent:
 			out.current = append(out.current, item)
-		case memory.KindConstraint, memory.KindPreference:
+		case gomemory.KindPreference:
 			out.constraints = append(out.constraints, item)
-		case memory.KindWorkflow:
+		case gomemory.KindProcedure:
 			out.workflows = append(out.workflows, item)
 		default:
 			out.facts = append(out.facts, item)
@@ -2229,7 +1888,7 @@ func prioritizeMemoryItems(items []memory.Item) prioritizedMemorySummary {
 	return out
 }
 
-func summarizeItemsByKind(items []memory.Item) []string {
+func summarizeItemsByKind(items []gomemory.Memory) []string {
 	lines := make([]string, 0, len(items))
 	for _, item := range items {
 		text := summarizeMemoryItemText(item)
@@ -2241,7 +1900,7 @@ func summarizeItemsByKind(items []memory.Item) []string {
 	return sanitizeSummaryOutputLines(lines, true, true)
 }
 
-func summarizeItemsByTags(items []memory.Item, tags []string) []string {
+func summarizeItemsByTags(items []gomemory.Memory, tags []string) []string {
 	want := map[string]bool{}
 	for _, tag := range tags {
 		want[strings.ToLower(strings.TrimSpace(tag))] = true
@@ -2249,7 +1908,7 @@ func summarizeItemsByTags(items []memory.Item, tags []string) []string {
 	lines := make([]string, 0, len(items))
 	for _, item := range items {
 		matched := false
-		for _, tag := range item.Tags {
+		for _, tag := range summaryMemoryTags(item) {
 			if want[strings.ToLower(strings.TrimSpace(tag))] {
 				matched = true
 				break
@@ -2265,18 +1924,24 @@ func summarizeItemsByTags(items []memory.Item, tags []string) []string {
 	return sanitizeSummaryOutputLines(lines, true, true)
 }
 
-func summarizeMemoryItemText(item memory.Item) string {
-	text := strings.TrimSpace(item.Text)
+func summarizeMemoryItemText(item gomemory.Memory) string {
+	text := strings.TrimSpace(item.Content)
 	if text == "" {
 		return ""
 	}
-	if hasSummaryTag(item.Tags, "tool-usage") {
+	if hasSummaryTag(summaryMemoryTags(item), "tool-usage") {
 		lower := strings.ToLower(text)
 		if strings.Contains(lower, "compacted session tools used:") || strings.Contains(lower, "compacted session tool usage:") {
 			return ""
 		}
 	}
 	return sanitizeSummaryOutputLine(sanitizeCompactionMemoryText(text), true, true)
+}
+
+func summaryMemoryTags(item gomemory.Memory) []string {
+	var tags []string
+	_ = json.Unmarshal(item.Attributes["tags"], &tags)
+	return tags
 }
 
 func sanitizeCompactionMemoryText(text string) string {
@@ -3377,7 +3042,7 @@ func TestOnlySummarizeForContext(transcript, previous string) string {
 	return summarizeForContext(transcript, previous, nil)
 }
 
-func TestOnlySummarizeForContextWithItems(transcript, previous string, items []memory.Item) string {
+func TestOnlySummarizeForContextWithItems(transcript, previous string, items []gomemory.Memory) string {
 	return summarizeForContext(transcript, previous, items)
 }
 
@@ -3390,15 +3055,6 @@ func sessionAllowsCrossSessionMemory(current *session.Session) bool {
 		return false
 	}
 	return *current.Metadata.CrossSessionMemory
-}
-
-// shouldRetrieveNewSessionMemory gates the one-shot memory bootstrap that runs
-// only for sessions that explicitly enabled cross-session memory.
-func shouldRetrieveNewSessionMemory(current *session.Session, newSession bool) bool {
-	if !sessionAllowsCrossSessionMemory(current) {
-		return false
-	}
-	return newSession || current.Metadata.MemoryBootstrapPending
 }
 
 func (a *App) recordCompactEvent(kind string, fields map[string]any) {

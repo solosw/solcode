@@ -14,8 +14,11 @@ const (
 	readMemoryMaxLimit     = 25
 )
 
+var readMemoryKinds = []string{"fact", "preference", "rule", "habit", "event", "procedure", "raw", "summary"}
+
 // MemoryReadRequest asks the memory layer for entries relevant to a query.
 type MemoryReadRequest struct {
+	ID        string
 	Query     string
 	Kind      string
 	Scope     string
@@ -26,6 +29,7 @@ type MemoryReadRequest struct {
 
 // MemoryEntry is one retrieved memory, flattened for display.
 type MemoryEntry struct {
+	ID    string
 	Text  string
 	Tier  string
 	Kind  string
@@ -55,6 +59,7 @@ type MemoryReader interface {
 
 // ReadMemoryParams is the input schema for the ReadMemory tool.
 type ReadMemoryParams struct {
+	ID    string `json:"id,omitempty"`
 	Query string `json:"query,omitempty"`
 	Kind  string `json:"kind,omitempty"`
 	Scope string `json:"scope,omitempty"`
@@ -77,16 +82,14 @@ func (t *readMemoryTool) Description() string {
 	return `Search what earlier work saved with WriteMemory: this session's entries, plus
 entries from earlier sessions when this session enabled cross-session memory.
 
-Sessions with cross-session memory enabled already receive the most relevant entries
-at start, so reach for this tool when you need more than that:
+Dynamic memory hints contain only IDs and summaries. Pass id to read the full memory
+when it is useful, or search with query:
 - before working out a build command, test layout, or project convention from scratch
 - when a decision looks like it was already made and you want the recorded reason
 - before saving a new entry, to see what is already remembered
-- with an empty query: returns the current belief set (one active item per topic)
-  plus recent entries
+- with an empty query: returns recent visible entries
 
-Pass a query describing what you need; leave it empty to list current beliefs and
-the most relevant recent entries. Narrow with kind or scope only when you are sure
+Pass a query describing what you need; leave it empty to list recent entries. Narrow with kind or scope only when you are sure
 of them, since a wrong filter hides entries that do exist. Results tagged
 other-session came from a different session than this one.
 
@@ -98,13 +101,14 @@ func (t *readMemoryTool) InputSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
+			"id": map[string]any{"type": "string", "description": "Exact memory ID from a candidate index. Reads the full authorized record instead of searching."},
 			"query": map[string]any{
 				"type":        "string",
 				"description": "What to look for, e.g. \"build and test commands\". Empty lists the most relevant recent entries.",
 			},
 			"kind": map[string]any{
 				"type":        "string",
-				"enum":        writeMemoryKinds,
+				"enum":        readMemoryKinds,
 				"description": "Optional filter: only return this kind of memory.",
 			},
 			"scope": map[string]any{
@@ -135,7 +139,7 @@ func (t *readMemoryTool) Invoke(ctx context.Context, uctx *UseContext, input jso
 		return ErrorResult("memory is not enabled for this session"), nil
 	}
 
-	kind, err := normalizeEnumValue(params.Kind, writeMemoryKinds, "", "kind")
+	kind, err := normalizeEnumValue(params.Kind, readMemoryKinds, "", "kind")
 	if err != nil {
 		return ErrorResult(err.Error()), nil
 	}
@@ -153,6 +157,7 @@ func (t *readMemoryTool) Invoke(ctx context.Context, uctx *UseContext, input jso
 	}
 
 	req := MemoryReadRequest{
+		ID:    strings.TrimSpace(params.ID),
 		Query: strings.TrimSpace(params.Query),
 		Kind:  kind,
 		Scope: scope,
@@ -202,6 +207,9 @@ func formatMemoryReadResult(result MemoryReadResult, req MemoryReadRequest) stri
 		}
 		b.WriteString(":\n")
 		for i, entry := range result.Entries {
+			if entry.ID != "" {
+				b.WriteString("ID: " + entry.ID + "\n")
+			}
 			b.WriteString(fmt.Sprintf("%d. [%s/%s", i+1, defaultIfEmpty(entry.Kind, "fact"), defaultIfEmpty(entry.Scope, "project")))
 			if entry.Tier != "" {
 				b.WriteString(" " + entry.Tier)
@@ -220,7 +228,7 @@ func formatMemoryReadResult(result MemoryReadResult, req MemoryReadRequest) stri
 		}
 	}
 	if !result.CrossSessionAllowed {
-		b.WriteString("\nNote: this session opted out of cross-session memory, so only its own entries are visible.")
+		b.WriteString("\nNote: this session opted out of cross-session retrieval; only its own retrieval memories and shared project rules/preferences are visible.")
 	}
 	if note := strings.TrimSpace(result.Note); note != "" {
 		b.WriteString("\n" + note)

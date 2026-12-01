@@ -33,7 +33,7 @@ func TestContextWindowOverflowContinuesAndPersists(t *testing.T) {
 				history = append(history, sdk.NewUserMessage(sdk.NewTextBlock("LATEST_REQUEST")), sdk.NewAssistantMessage(sdk.NewTextBlock("recent answer")))
 			}
 			registry := tool.NewRegistry()
-			registry.Register(tool.ContextTools(nil, nil)...)
+			registry.Register(tool.ContextTools(nil)...)
 			state := contextcompression.New()
 			if err := state.Sync(history); err != nil {
 				t.Fatal(err)
@@ -110,7 +110,7 @@ func TestContextWindowUpstreamRejectionRetriesWithoutUsingTurn(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			history := contextWindowHistory()
 			registry := tool.NewRegistry()
-			registry.Register(tool.ContextTools(nil, nil)...)
+			registry.Register(tool.ContextTools(nil)...)
 			calls, windows := 0, 0
 			firstSize := 0
 			client := compressionRequestClientFunc(func(_ context.Context, req cpanthropic.MessageRequest) (*sdk.Message, error) {

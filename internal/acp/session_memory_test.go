@@ -11,7 +11,6 @@ import (
 	"github.com/solosw/solcode/internal/agent"
 	"github.com/solosw/solcode/internal/app"
 	"github.com/solosw/solcode/internal/config"
-	"github.com/solosw/solcode/internal/memory"
 	"github.com/solosw/solcode/internal/session"
 	"github.com/solosw/solcode/internal/tool"
 )
@@ -43,7 +42,7 @@ func TestACPNewSessionDefaultsToCrossSessionMemory(t *testing.T) {
 	if len(current.Messages) != 0 {
 		t.Fatal("enabling cross-session memory must not copy an older session's transcript")
 	}
-	if sess.application.Config.Memory.Enabled || sess.application.MemoryManager != nil {
+	if sess.application.Config.Memory.Enabled {
 		t.Fatal("a session opt-in must not override the globally disabled memory feature")
 	}
 	mustCall(t, client, MethodSessionPrompt, map[string]any{
@@ -162,7 +161,12 @@ func TestACPNewSessionMemoryFailureDoesNotLeaveSessionRegistered(t *testing.T) {
 }
 
 func TestACPNewSessionCanReadEarlierSessionsMemoryByDefault(t *testing.T) {
-	client := newACPHarness(t, nil)
+	database := filepath.Join(t.TempDir(), "memory.db")
+	client := newACPHarnessWithConfig(t, func(cfg config.Config) config.Config {
+		cfg.Memory.Enabled = true
+		cfg.Memory.Path = database
+		return cfg
+	}, nil)
 	mustCall(t, client, MethodInitialize, map[string]any{"protocolVersion": 1})
 	var result SessionNewResult
 	if err := json.Unmarshal(mustCall(t, client, MethodSessionNew, map[string]any{"cwd": t.TempDir()}), &result); err != nil {
@@ -170,21 +174,16 @@ func TestACPNewSessionCanReadEarlierSessionsMemoryByDefault(t *testing.T) {
 	}
 	sess := client.server.getSession(result.SessionID)
 	application := sess.application
-	// Use a local-only memory manager so this exercises the real read gate
-	// without a provider request or native model initialization.
-	application.Config.Memory.Enabled = true
-	application.MemoryStore = memory.NewFileStore(t.TempDir())
-	application.MemoryManager = memory.NewManager(application.MemoryStore, memory.DefaultGate{}, memory.StaticJudge{})
 	written, err := application.WriteMemory(t.Context(), tool.MemoryWriteRequest{
 		Text:      "Run the repository's CLI tests before committing changes.",
-		Kind:      "workflow",
+		Kind:      "fact",
 		Scope:     "project",
 		SessionID: "earlier-session",
 	})
 	if err != nil || !written.Stored {
 		t.Fatalf("seed memory = %+v, error = %v", written, err)
 	}
-	read, err := application.ReadMemory(t.Context(), tool.MemoryReadRequest{SessionID: sess.persistID(), Limit: 10})
+	read, err := application.ReadMemory(t.Context(), tool.MemoryReadRequest{SessionID: sess.persistID(), Query: "repository", Limit: 10})
 	if err != nil || !read.CrossSessionAllowed {
 		t.Fatalf("new ACP session did not allow cross-session reads: %+v, error = %v", read, err)
 	}

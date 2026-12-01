@@ -82,8 +82,8 @@ func TestApplyWorkDirOverrideUpdatesDefaultStateDirs(t *testing.T) {
 	if cfg.Session.Dir != config.DefaultSessionDir(newWorkDir) {
 		t.Fatalf("Session.Dir = %q, want %q", cfg.Session.Dir, config.DefaultSessionDir(newWorkDir))
 	}
-	if cfg.Memory.Dir != config.DefaultMemoryDir(newWorkDir) {
-		t.Fatalf("Memory.Dir = %q, want %q", cfg.Memory.Dir, config.DefaultMemoryDir(newWorkDir))
+	if cfg.Memory.Path != config.DefaultMemoryPath(newWorkDir) {
+		t.Fatalf("Memory.Path = %q, want %q", cfg.Memory.Path, config.DefaultMemoryPath(newWorkDir))
 	}
 }
 
@@ -91,16 +91,16 @@ func TestApplyWorkDirOverridePreservesCustomStateDirs(t *testing.T) {
 	cfg := config.Default()
 	cfg.WorkDir = filepath.Join(t.TempDir(), "old")
 	customSessionDir := filepath.Join(t.TempDir(), "sessions")
-	customMemoryDir := filepath.Join(t.TempDir(), "memories")
+	customMemoryPath := filepath.Join(t.TempDir(), "memory.db")
 	cfg.Session.Dir = customSessionDir
-	cfg.Memory.Dir = customMemoryDir
+	cfg.Memory.Path = customMemoryPath
 	applyWorkDirOverride(&cfg, filepath.Join(t.TempDir(), "new"))
 
 	if cfg.Session.Dir != customSessionDir {
 		t.Fatalf("Session.Dir = %q, want custom path %q", cfg.Session.Dir, customSessionDir)
 	}
-	if cfg.Memory.Dir != customMemoryDir {
-		t.Fatalf("Memory.Dir = %q, want custom path %q", cfg.Memory.Dir, customMemoryDir)
+	if cfg.Memory.Path != customMemoryPath {
+		t.Fatalf("Memory.Path = %q, want custom path %q", cfg.Memory.Path, customMemoryPath)
 	}
 }
 

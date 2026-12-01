@@ -28,7 +28,6 @@
     "timeout_sec": 20,
     "route_min_confidence": 0.6,
     "routing": false,
-    "memory_judge": false,
     "guardrail": false
   },
   "embedding": {
@@ -115,6 +114,7 @@
   },
   "memory": {
     "enabled": true,
+    "path": "",
     "max_recent_turns": 20,
     "compaction_trigger_percent": 85,
     "compaction_target_percent": 15

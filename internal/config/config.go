@@ -98,11 +98,8 @@ func DefaultSessionDir(workDir string) string {
 	return filepath.Join(UserStateDir(), "sessions")
 }
 
-func DefaultMemoryDir(workDir string) string {
-	if projectSubDir(workDir) != "" {
-		return filepath.Join(ProjectStateDir(workDir), "memories")
-	}
-	return filepath.Join(UserStateDir(), "memories")
+func DefaultMemoryPath(workDir string) string {
+	return filepath.Join(ProjectStateDir(workDir), "gomemory", "memory.db")
 }
 
 func DefaultTodoPath(workDir string) string {
@@ -180,9 +177,6 @@ type Config struct {
 	Jev JevConfig `json:"jev,omitempty"`
 	// ORT only parses deprecated settings; all app-local inference uses GGUF.
 	ORT ORTConfig `json:"ort,omitempty"`
-	// DeprecatedEmbedding is the legacy top-level embedding block.
-	// Normalize migrates it into Memory.Embedding when the nested field is empty.
-	DeprecatedEmbedding EmbeddingConfig `json:"embedding,omitempty"`
 
 	Provider   string           `json:"provider,omitempty"`
 	Providers  []ProviderConfig `json:"providers,omitempty"`
@@ -264,20 +258,10 @@ type ORTConfig struct {
 
 // Embedding backend type values for Memory.Embedding.Type.
 const (
-	EmbeddingBackendAPI  = "api"
-	EmbeddingBackendGGUF = "gguf"
-	// EmbeddingBackendLocal is accepted as an alias of gguf during migration.
+	EmbeddingBackendAPI   = "api"
+	EmbeddingBackendGGUF  = "gguf"
 	EmbeddingBackendLocal = "local"
 )
-
-// DefaultEmbeddingDir is the project-scoped embedding root (chromem index),
-// sibling of knowledge.db under ProjectStateDir.
-func DefaultEmbeddingDir(workDir string) string {
-	if projectSubDir(workDir) != "" {
-		return filepath.Join(ProjectStateDir(workDir), "embeddings")
-	}
-	return filepath.Join(UserStateDir(), "embeddings")
-}
 
 // SharedEmbeddingModelDir is the user-level embedding model cache
 // (~/.solcode/models), shared with Jev and the memory organizer.
@@ -290,7 +274,6 @@ func SharedEmbeddingModelDir() string {
 // Nested under memory{} as memory.embedding. type=api talks to an
 // OpenAI-compatible /v1/embeddings endpoint. type=gguf uses llama.cpp with a
 // local EmbeddingGemma GGUF (legacy type=local is remapped to gguf).
-// Dir is always normalized to DefaultEmbeddingDir(WorkDir).
 type EmbeddingConfig struct {
 	// Enabled turns on embeddings. Activation still depends on Type:
 	// api needs a resolvable APIKey and model; gguf needs a GGUF path/model id.
@@ -321,9 +304,6 @@ type EmbeddingConfig struct {
 	GPULayers int `json:"gpu_layers,omitempty"`
 	// IdleUnloadSec: 0 releases after each Embed (default); negative keeps resident.
 	IdleUnloadSec int `json:"idle_unload_sec,omitempty"`
-	// Dir is the project embedding root (chromem index).
-	// Always forced to DefaultEmbeddingDir(WorkDir) on normalize.
-	Dir string `json:"dir,omitempty"`
 	// TimeoutSec bounds one embedding request (default 30, max 300).
 	TimeoutSec int `json:"timeout_sec,omitempty"`
 	// Dimensions optionally truncates output then re-normalizes (MRL).
@@ -366,8 +346,6 @@ type JevConfig struct {
 	RouteMinConfidence float64 `json:"route_min_confidence,omitempty"`
 	// Routing enables the skill/tool semantic fallback.
 	Routing bool `json:"routing,omitempty"`
-	// MemoryJudge enables Jev memory classification.
-	MemoryJudge bool `json:"memory_judge,omitempty"`
 	// Guardrail enables the pre-action safety check.
 	Guardrail bool `json:"guardrail,omitempty"`
 }
@@ -459,25 +437,17 @@ type KnowledgeGraphConfig struct {
 }
 
 type MemoryConfig struct {
-	Enabled                  bool    `json:"enabled,omitempty"`
-	Dir                      string  `json:"dir,omitempty"`
-	MaxRecentTurns           int     `json:"max_recent_turns,omitempty"`
-	SummaryThresholdTokens   int     `json:"summary_threshold_tokens,omitempty"`
-	SummaryTriggerPercent    int     `json:"summary_trigger_percent,omitempty"`
-	CompactionTriggerPercent int     `json:"compaction_trigger_percent,omitempty"`
-	CompactionTargetPercent  int     `json:"compaction_target_percent,omitempty"`
-	RetrievalLimit           int     `json:"retrieval_limit,omitempty"`
-	RetrievalContextPercent  int     `json:"retrieval_context_percent,omitempty"`
-	RetrievalMinTokens       int     `json:"retrieval_min_tokens,omitempty"`
-	RetrievalMaxTokens       int     `json:"retrieval_max_tokens,omitempty"`
-	RetrievalM2Limit         int     `json:"retrieval_m2_limit,omitempty"`
-	RetrievalM3Limit         int     `json:"retrieval_m3_limit,omitempty"`
-	RetrievalM4Limit         int     `json:"retrieval_m4_limit,omitempty"`
-	RetrievalM5Limit         int     `json:"retrieval_m5_limit,omitempty"`
-	TierM1TTLHours           int     `json:"tier_m1_ttl_hours,omitempty"`
-	TierM2TTLHours           int     `json:"tier_m2_ttl_hours,omitempty"`
-	PromotionAccessThreshold int     `json:"promotion_access_threshold,omitempty"`
-	PromotionConfidence      float64 `json:"promotion_confidence,omitempty"`
+	Enabled                  bool   `json:"enabled,omitempty"`
+	Path                     string `json:"path,omitempty"`
+	MaxRecentTurns           int    `json:"max_recent_turns,omitempty"`
+	SummaryThresholdTokens   int    `json:"summary_threshold_tokens,omitempty"`
+	SummaryTriggerPercent    int    `json:"summary_trigger_percent,omitempty"`
+	CompactionTriggerPercent int    `json:"compaction_trigger_percent,omitempty"`
+	CompactionTargetPercent  int    `json:"compaction_target_percent,omitempty"`
+	RetrievalLimit           int    `json:"retrieval_limit,omitempty"`
+	RetrievalContextPercent  int    `json:"retrieval_context_percent,omitempty"`
+	RetrievalMinTokens       int    `json:"retrieval_min_tokens,omitempty"`
+	RetrievalMaxTokens       int    `json:"retrieval_max_tokens,omitempty"`
 	// Organizer is the shared backend for session compression summaries and
 	// asynchronous memory summarization and extraction.
 	// When enabled, it owns memory writes instead of model-visible write tools.
@@ -642,14 +612,6 @@ func Default() Config {
 			RetrievalContextPercent:  10,
 			RetrievalMinTokens:       10_000,
 			RetrievalMaxTokens:       50_000,
-			RetrievalM2Limit:         4,
-			RetrievalM3Limit:         3,
-			RetrievalM4Limit:         3,
-			RetrievalM5Limit:         2,
-			TierM1TTLHours:           12,
-			TierM2TTLHours:           72,
-			PromotionAccessThreshold: 3,
-			PromotionConfidence:      0.75,
 		},
 		// Eager tool-result compression via PostToolUse builtin hook (headroom legacy).
 		Hooks: hook.DefaultConfig(),
@@ -1191,12 +1153,12 @@ func (cfg *Config) normalizeSessionMemory() {
 	if cfg.Memory.MaxRecentTurns <= 0 {
 		cfg.Memory.MaxRecentTurns = 20
 	}
-	if cfg.Memory.Dir == "" {
-		cfg.Memory.Dir = DefaultMemoryDir(cfg.WorkDir)
+	if cfg.Memory.Path == "" {
+		cfg.Memory.Path = DefaultMemoryPath(cfg.WorkDir)
 	} else {
-		cfg.Memory.Dir = expandPath(cfg.Memory.Dir)
-		if !filepath.IsAbs(cfg.Memory.Dir) && cfg.WorkDir != "" {
-			cfg.Memory.Dir = filepath.Join(cfg.WorkDir, cfg.Memory.Dir)
+		cfg.Memory.Path = expandPath(cfg.Memory.Path)
+		if !filepath.IsAbs(cfg.Memory.Path) && cfg.WorkDir != "" {
+			cfg.Memory.Path = filepath.Join(cfg.WorkDir, cfg.Memory.Path)
 		}
 	}
 	if cfg.Memory.SummaryThresholdTokens <= 0 {
@@ -1243,30 +1205,6 @@ func (cfg *Config) normalizeSessionMemory() {
 	}
 	if cfg.Memory.RetrievalMaxTokens < cfg.Memory.RetrievalMinTokens {
 		cfg.Memory.RetrievalMaxTokens = cfg.Memory.RetrievalMinTokens
-	}
-	if cfg.Memory.RetrievalM2Limit <= 0 {
-		cfg.Memory.RetrievalM2Limit = 4
-	}
-	if cfg.Memory.RetrievalM3Limit <= 0 {
-		cfg.Memory.RetrievalM3Limit = 3
-	}
-	if cfg.Memory.RetrievalM4Limit <= 0 {
-		cfg.Memory.RetrievalM4Limit = 3
-	}
-	if cfg.Memory.RetrievalM5Limit <= 0 {
-		cfg.Memory.RetrievalM5Limit = 2
-	}
-	if cfg.Memory.TierM1TTLHours <= 0 {
-		cfg.Memory.TierM1TTLHours = 12
-	}
-	if cfg.Memory.TierM2TTLHours <= 0 {
-		cfg.Memory.TierM2TTLHours = 72
-	}
-	if cfg.Memory.PromotionAccessThreshold <= 0 {
-		cfg.Memory.PromotionAccessThreshold = 3
-	}
-	if cfg.Memory.PromotionConfidence <= 0 {
-		cfg.Memory.PromotionConfidence = 0.75
 	}
 }
 
@@ -1535,11 +1473,6 @@ func applyJSONConfig(cfg *Config, data []byte) error {
 			}
 		case "ort":
 			if err := json.Unmarshal(value, &cfg.ORT); err != nil {
-				return err
-			}
-		case "embedding":
-			// Legacy top-level embedding{}; normalizeEmbedding migrates into memory.embedding.
-			if err := json.Unmarshal(value, &cfg.DeprecatedEmbedding); err != nil {
 				return err
 			}
 		case "provider":
@@ -1987,18 +1920,11 @@ func (c Config) ComputerUseEnabled() bool {
 	return c.ComputerUse.Enabled && c.ComputerUse.Backend == ComputerUseBackendNative
 }
 
-// normalizeEmbedding resolves env indirection, migrates the legacy top-level
-// embedding{} block into memory.embedding, and forces the project-scoped dir.
+// normalizeEmbedding resolves configured embedding environment variables.
 func (cfg *Config) normalizeEmbedding() {
 	if cfg == nil {
 		return
 	}
-	// Prefer nested memory.embedding; fall back to legacy top-level embedding{}.
-	if embeddingConfigEmpty(cfg.Memory.Embedding) && !embeddingConfigEmpty(cfg.DeprecatedEmbedding) {
-		cfg.Memory.Embedding = cfg.DeprecatedEmbedding
-	}
-	cfg.DeprecatedEmbedding = EmbeddingConfig{}
-
 	emb := &cfg.Memory.Embedding
 	emb.Type = strings.ToLower(strings.TrimSpace(emb.Type))
 	switch emb.Type {
@@ -2064,8 +1990,6 @@ func (cfg *Config) normalizeEmbedding() {
 			emb.ContextSize = 8192
 		}
 	}
-	// Project index root is fixed; ignore any custom dir from settings.
-	emb.Dir = DefaultEmbeddingDir(cfg.WorkDir)
 	if emb.TimeoutSec <= 0 {
 		emb.TimeoutSec = 30
 	}
@@ -2089,7 +2013,6 @@ func embeddingConfigEmpty(e EmbeddingConfig) bool {
 		strings.TrimSpace(e.BaseURL) == "" &&
 		strings.TrimSpace(e.APIKeyEnv) == "" &&
 		strings.TrimSpace(e.BaseURLEnv) == "" &&
-		strings.TrimSpace(e.Dir) == "" &&
 		e.TimeoutSec == 0 &&
 		e.Dimensions == 0 &&
 		e.ContextSize == 0 &&

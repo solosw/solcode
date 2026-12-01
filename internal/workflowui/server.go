@@ -335,7 +335,9 @@ type settingsResponse struct {
 	// ORT is retained only for source compatibility; it is not exposed.
 	ORT ortSettings `json:"-"`
 	// Embedding configures optional vector embeddings (memory.embedding).
-	Embedding embeddingSettings `json:"embedding"`
+	Embedding     embeddingSettings `json:"embedding"`
+	MemoryEnabled bool              `json:"memory_enabled"`
+	MemoryPath    string            `json:"memory_path"`
 	// MemoryOrganizer selects a local or independently configured API model.
 	MemoryOrganizer memoryOrganizerSettings `json:"memory_organizer"`
 }
@@ -373,14 +375,13 @@ type jevSettings struct {
 	TimeoutSec         int     `json:"timeout_sec"`
 	RouteMinConfidence float64 `json:"route_min_confidence"`
 	Routing            bool    `json:"routing"`
-	MemoryJudge        bool    `json:"memory_judge"`
 	Guardrail          bool    `json:"guardrail"`
 }
 
 // embeddingSettings is the UI-facing view of the embedding backend.
 //
 // APIKeySet reports whether a key is resolvable without ever sending the key
-// itself to the browser. Dir is the project-scoped ProjectStateDir/embeddings path.
+// itself to the browser.
 type embeddingSettings struct {
 	Enabled       bool   `json:"enabled"`
 	Type          string `json:"type"`
@@ -394,7 +395,6 @@ type embeddingSettings struct {
 	Threads       int    `json:"threads"`
 	GPULayers     int    `json:"gpu_layers"`
 	IdleUnloadSec int    `json:"idle_unload_sec"`
-	Dir           string `json:"dir"`
 	TimeoutSec    int    `json:"timeout_sec"`
 	Dimensions    int    `json:"dimensions"`
 }
@@ -645,7 +645,6 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 			TimeoutSec:         cfg.Jev.TimeoutSec,
 			RouteMinConfidence: cfg.Jev.RouteMinConfidence,
 			Routing:            cfg.Jev.Routing,
-			MemoryJudge:        cfg.Jev.MemoryJudge,
 			Guardrail:          cfg.Jev.Guardrail,
 		},
 		ORT: ortSettings{
@@ -665,11 +664,12 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 			Threads:       cfg.Memory.Embedding.Threads,
 			GPULayers:     cfg.Memory.Embedding.GPULayers,
 			IdleUnloadSec: cfg.Memory.Embedding.IdleUnloadSec,
-			Dir:           cfg.Memory.Embedding.Dir,
 			TimeoutSec:    cfg.Memory.Embedding.TimeoutSec,
 			Dimensions:    cfg.Memory.Embedding.Dimensions,
 		},
 		SubagentModel:   strings.TrimSpace(cfg.Subagents.Model),
+		MemoryEnabled:   cfg.Memory.Enabled,
+		MemoryPath:      cfg.Memory.Path,
 		MemoryOrganizer: buildMemoryOrganizerSettings(cfg),
 	}
 	for _, p := range cfg.Providers {
@@ -793,6 +793,8 @@ func settingsModelName(cfg config.Config) string {
 }
 
 type settingsUpdate struct {
+	MemoryEnabled             *bool   `json:"memory_enabled,omitempty"`
+	MemoryPath                *string `json:"memory_path,omitempty"`
 	SubagentModel             *string `json:"subagent_model,omitempty"`
 	ToolSearchEnabled         *bool   `json:"tool_search_enabled,omitempty"`
 	MemoryOrganizerBaseURL    *string `json:"memory_organizer_base_url,omitempty"`
@@ -830,7 +832,6 @@ type settingsUpdate struct {
 	JevTimeoutSec         *int     `json:"jev_timeout_sec,omitempty"`
 	JevRouteMinConfidence *float64 `json:"jev_route_min_confidence,omitempty"`
 	JevRouting            *bool    `json:"jev_routing,omitempty"`
-	JevMemoryJudge        *bool    `json:"jev_memory_judge,omitempty"`
 	JevGuardrail          *bool    `json:"jev_guardrail,omitempty"`
 
 	// ORT fields (shared CUDA switch). Absent fields leave current values.
@@ -906,6 +907,12 @@ func (s *Server) postSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.SubagentModel != nil {
 		next.Subagents.Model = strings.TrimSpace(*req.SubagentModel)
+	}
+	if req.MemoryEnabled != nil {
+		next.Memory.Enabled = *req.MemoryEnabled
+	}
+	if req.MemoryPath != nil {
+		next.Memory.Path = strings.TrimSpace(*req.MemoryPath)
 	}
 	applyComputerUseSettings(&next, req)
 	applyJevSettings(&next, req)
@@ -1012,9 +1019,6 @@ func applyJevSettings(cfg *config.Config, req settingsUpdate) {
 	if req.JevRouting != nil {
 		cfg.Jev.Routing = *req.JevRouting
 	}
-	if req.JevMemoryJudge != nil {
-		cfg.Jev.MemoryJudge = *req.JevMemoryJudge
-	}
 	if req.JevGuardrail != nil {
 		cfg.Jev.Guardrail = *req.JevGuardrail
 	}
@@ -1036,8 +1040,6 @@ func applyORTSettings(cfg *config.Config, req settingsUpdate) {
 // applyEmbeddingSettings applies the Embedding fields that were provided.
 //
 // Each field is optional so a partial update cannot silently reset the rest.
-// Dir is never taken from the request — normalizeEmbedding always forces
-// DefaultEmbeddingDir(WorkDir) (sibling of knowledge.db).
 func applyEmbeddingSettings(cfg *config.Config, req settingsUpdate) {
 	if cfg == nil {
 		return

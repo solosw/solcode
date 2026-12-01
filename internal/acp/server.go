@@ -1421,8 +1421,8 @@ func applyWorkDir(cfg *config.Config, workDir string) {
 	if cfg.Session.Dir == "" || cfg.Session.Dir == config.DefaultSessionDir(previous) {
 		cfg.Session.Dir = config.DefaultSessionDir(cfg.WorkDir)
 	}
-	if cfg.Memory.Dir == "" || cfg.Memory.Dir == config.DefaultMemoryDir(previous) {
-		cfg.Memory.Dir = config.DefaultMemoryDir(cfg.WorkDir)
+	if cfg.Memory.Path == "" || cfg.Memory.Path == config.DefaultMemoryPath(previous) {
+		cfg.Memory.Path = config.DefaultMemoryPath(cfg.WorkDir)
 	}
 }
 

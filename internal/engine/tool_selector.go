@@ -42,11 +42,9 @@ var coreToolNames = map[string]bool{
 // hiddenFromModel tools stay registered for execution/tests but are never
 // exposed on the model tool list (including ToolSearch sticky enable).
 var hiddenFromModel = map[string]bool{
-	tool.WriteSessionMemoryToolName: true, // legacy execution; WriteMemory is the shared write entry point
-	tool.ReadMemoryToolName:         true, // legacy execution; search_context is the shared read entry point
-	tool.ReadSessionMemoryToolName:  true,
-	tool.ReadObservationToolName:    true,
-	tool.SubagentToolName:           true, // Task orchestrates Subagent; not model-visible
+	tool.ReadMemoryToolName:      true, // search_context is the shared read entry point
+	tool.ReadObservationToolName: true,
+	tool.SubagentToolName:        true, // Task orchestrates Subagent; not model-visible
 }
 
 // SelectToolsForTurn keeps the full registry available for execution and

@@ -17,7 +17,7 @@ func TestPersistentChildRestoresCompressionEvidence(t *testing.T) {
 	dir := t.TempDir()
 	workdir := t.TempDir()
 	reg := tool.NewRegistry()
-	reg.Register(tool.ContextTools(nil, nil)...)
+	reg.Register(tool.ContextTools(nil)...)
 	state := contextcompression.New()
 	original := []sdk.MessageParam{sdk.NewUserMessage(sdk.NewTextBlock("old request")), sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("PRIVATE_ORIGINAL_EVIDENCE ", 300))), sdk.NewUserMessage(sdk.NewTextBlock("new task")), sdk.NewAssistantMessage(sdk.NewTextBlock("ready"))}
 	if err := state.Sync(original); err != nil {

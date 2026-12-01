@@ -2,7 +2,6 @@ package embedding
 
 import (
 	"math"
-	"path/filepath"
 	"testing"
 
 	"github.com/solosw/solcode/internal/config"
@@ -37,16 +36,4 @@ func TestResolveDefaultGGUFPath(t *testing.T) {
 		t.Fatal("wrong default model")
 	}
 
-}
-
-func TestDefaultEmbeddingDirSiblingOfKnowledge(t *testing.T) {
-	work := `C:\software\projects\demo`
-	got := config.DefaultEmbeddingDir(work)
-	know := config.DefaultKnowledgeGraphPath(work)
-	if filepath.Dir(got) != filepath.Dir(know) {
-		t.Fatalf("dir parent mismatch: emb=%q know=%q", got, know)
-	}
-	if filepath.Base(got) != "embeddings" {
-		t.Fatalf("base=%q", filepath.Base(got))
-	}
 }

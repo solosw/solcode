@@ -11,7 +11,6 @@ import (
 	"github.com/solosw/solcode/internal/config"
 	"github.com/solosw/solcode/internal/engine"
 	"github.com/solosw/solcode/internal/jevlocal"
-	"github.com/solosw/solcode/internal/memory"
 	"github.com/solosw/solcode/internal/systemone"
 	"github.com/solosw/solcode/internal/tool"
 )
@@ -66,7 +65,6 @@ func buildJev(cfg config.Config) (*jevRuntime, error) {
 		closer:         closer,
 		routeMin:       cfg.Jev.RouteMinConfidence,
 		routingEnabled: cfg.Jev.Routing,
-		memoryEnabled:  cfg.Jev.MemoryJudge,
 		guardEnabled:   cfg.Jev.Guardrail,
 	}, nil
 }
@@ -90,7 +88,6 @@ type jevRuntime struct {
 	closer         func() error
 	routeMin       float64
 	routingEnabled bool
-	memoryEnabled  bool
 	guardEnabled   bool
 }
 
@@ -122,23 +119,6 @@ func (j *jevRuntime) shouldInjectWorkingSet() func(context.Context, map[string]a
 			}, j.routeConfidence(), "inject")
 		return choice == "inject"
 	}
-}
-
-// memoryJudge returns the Jev memory judge, or nil when memory judgement is off.
-func (j *jevRuntime) memoryJudge() memory.Judge {
-	if j == nil || !j.memoryEnabled || j.decider == nil {
-		return nil
-	}
-	return memory.JevJudge{Decider: j.decider, MinConfidence: j.routeMin}
-}
-
-// memoryExtractor returns the Jev memory extractor, or nil when memory
-// judgement is off.
-func (j *jevRuntime) memoryExtractor() memory.Extractor {
-	if j == nil || !j.memoryEnabled || j.decider == nil {
-		return nil
-	}
-	return memory.JevExtractor{Judge: memory.JevJudge{Decider: j.decider, MinConfidence: j.routeMin}}
 }
 
 // guardrail returns the engine-facing tool guardrail, or nil when it is off.

@@ -2,12 +2,10 @@ package embedding
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"strings"
 	"time"
 
-	"github.com/philippgille/chromem-go"
 	"github.com/solosw/solcode/internal/config"
 )
 
@@ -39,16 +37,6 @@ func NewProvider(opts Options) (Provider, error) {
 		return newGGUFProvider(opts)
 	default:
 		return newAPIProvider(opts)
-	}
-}
-
-// EmbeddingFunc adapts a Provider to chromem-go's EmbeddingFunc.
-func EmbeddingFunc(p Provider) chromem.EmbeddingFunc {
-	return func(ctx context.Context, text string) ([]float32, error) {
-		if p == nil {
-			return nil, fmt.Errorf("embedding provider is nil")
-		}
-		return p.Embed(ctx, text)
 	}
 }
 

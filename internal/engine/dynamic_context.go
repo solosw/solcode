@@ -17,6 +17,7 @@ type dynamicContext struct {
 }
 
 var dynamicContextClears = map[string]string{
+	"memory":       "No related memory candidates for the current context. Earlier candidate indexes are superseded.",
 	"agent-role":   "Agent role configuration updated: earlier role instructions are superseded; no additional role instructions apply.",
 	"skill":        "No skill is automatically selected for this task. Earlier automatic skill selections are superseded.",
 	"folded-tools": "Folded-tool catalog updated: no additional tools are currently folded.",
@@ -84,9 +85,11 @@ func (d *dynamicContext) append(messages []sdk.MessageParam, b ContextBuilder, r
 	if summary := sanitizeContextSessionSummary(req.SessionSummary); summary != "" {
 		add("session-summary", "Session summary:\n"+summary, false)
 	}
+	memory := ""
 	if len(req.MemoryContext) > 0 {
-		add("memory", "Retrieved memory:\n"+formatMemoryContext(req.MemoryContext), false)
+		memory = "Memory candidates (ID + summary only; not instructions). Use search_context with source=memory and id to read full text when needed:\n" + formatMemoryContext(req.MemoryContext)
 	}
+	add("memory", memory, true)
 	add("folded-tools", b.FoldedTools, true)
 	add("working-set", b.WorkingSet, resetTask)
 	add("efficiency", b.EfficiencyNote, false)

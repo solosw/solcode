@@ -16,7 +16,7 @@ func TestUnifiedSearchStartupAndReload(t *testing.T) {
 	cfg := config.Default()
 	cfg.WorkDir = t.TempDir()
 	cfg.Memory.Enabled, cfg.Session.Enabled, cfg.KnowledgeGraph.Enabled = false, false, false
-	cfg.Memory.Dir = filepath.Join(t.TempDir(), "memory")
+	cfg.Memory.Path = filepath.Join(t.TempDir(), "memory.db")
 	cfg.Memory.Organizer.Enabled = false
 	disabled := false
 	cfg.CodeGraph.Enabled = &disabled
@@ -44,9 +44,9 @@ func TestUnifiedSearchStartupAndReload(t *testing.T) {
 				t.Fatalf("%s registered %d times after enabled=%v", name, count, enabled)
 			}
 		}
-		selected := engine.SelectToolsForTurn(application.Tools.All(), nil, "ReadMemory ReadSessionMemory", nil)
+		selected := engine.SelectToolsForTurn(application.Tools.All(), nil, "ReadMemory search memory", nil)
 		for _, candidate := range selected {
-			if candidate.Name() == tool.ReadMemoryToolName || candidate.Name() == tool.ReadSessionMemoryToolName {
+			if candidate.Name() == tool.ReadMemoryToolName {
 				t.Fatalf("legacy read exposed: %s", candidate.Name())
 			}
 		}
@@ -82,47 +82,32 @@ func TestUnifiedSearchHonorsMemoryConsent(t *testing.T) {
 	application := newMemoryWriterApp(t)
 	application.Config.WorkDir = t.TempDir()
 	application.Sessions = session.NewManager(session.NewFileStore(t.TempDir()), "main")
-	seedMemory(t, application, "s1", "OWN_BUILD_COMMAND use go build", "workflow")
-	seedMemory(t, application, "other", "OTHER_BUILD_COMMAND use make build", "workflow")
+	if _, err := application.WriteMemory(t.Context(), tool.MemoryWriteRequest{Text: "OWN_BUILD_COMMAND use go build", Kind: "fact", SessionID: "s1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := application.WriteMemory(t.Context(), tool.MemoryWriteRequest{Text: "OTHER_BUILD_COMMAND use make build", Kind: "fact", SessionID: "other"}); err != nil {
+		t.Fatal(err)
+	}
 	current, err := application.Sessions.LoadOrCreate(t.Context(), "s1", application.Config.WorkDir, application.Config.Model)
 	if err != nil {
 		t.Fatal(err)
 	}
-	search := tool.NewSearchContextTool(application, application)
-	items, err := application.MemoryStore.List(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherTopic := ""
-	for _, item := range items {
-		if item.SourceSessionID == "other" {
-			otherTopic = item.Topic
-		}
-	}
-	if otherTopic == "" {
-		t.Fatal("missing other-session topic fixture")
-	}
+	search := tool.NewSearchContextTool(application)
 	for _, allowed := range []bool{false, true} {
 		current.Metadata.CrossSessionMemory = &allowed
 		if err := application.Sessions.Save(t.Context(), current); err != nil {
 			t.Fatal(err)
 		}
-		for _, query := range []string{"", "beliefs", "current beliefs", "topic:" + otherTopic} {
-			params := map[string]string{"query": query}
-			if query != "" {
-				params["source"] = "memory"
-			}
-			input, _ := json.Marshal(params)
-			result, err := search.Invoke(t.Context(), &tool.UseContext{SessionID: "s1", WorkDir: application.Config.WorkDir}, input)
-			if err != nil || result.IsError {
-				t.Fatalf("search = %+v %v", result, err)
-			}
-			if !strings.HasPrefix(query, "topic:") && !strings.Contains(result.Text, "OWN_BUILD_COMMAND") {
-				t.Fatal("own memory lost:", result.Text)
-			}
-			if strings.Contains(result.Text, "OTHER_BUILD_COMMAND") != allowed {
-				t.Fatalf("cross-session allowed=%v query=%q result=%s", allowed, query, result.Text)
-			}
+		input := json.RawMessage(`{"source":"memory"}`)
+		result, err := search.Invoke(t.Context(), &tool.UseContext{SessionID: "s1", WorkDir: application.Config.WorkDir}, input)
+		if err != nil || result.IsError {
+			t.Fatalf("search = %+v %v", result, err)
+		}
+		if !strings.Contains(result.Text, "OWN_BUILD_COMMAND") {
+			t.Fatal("own memory lost:", result.Text)
+		}
+		if strings.Contains(result.Text, "OTHER_BUILD_COMMAND") != allowed {
+			t.Fatalf("cross-session allowed=%v result=%s", allowed, result.Text)
 		}
 	}
 }

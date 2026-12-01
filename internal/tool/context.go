@@ -20,8 +20,8 @@ type contextTool struct {
 	name string
 }
 
-func ContextTools(memory MemoryReader, session SessionMemoryReader) []Tool {
-	return []Tool{&contextTool{name: CompressToolName}, &contextTool{name: DecompressToolName}, NewSearchContextTool(memory, session), &contextTool{name: ACPStatusToolName}}
+func ContextTools(memory MemoryReader) []Tool {
+	return []Tool{&contextTool{name: CompressToolName}, &contextTool{name: DecompressToolName}, NewSearchContextTool(memory), &contextTool{name: ACPStatusToolName}}
 }
 func (t *contextTool) Name() string { return t.name }
 func (t *contextTool) Description() string {

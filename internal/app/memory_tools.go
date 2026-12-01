@@ -14,7 +14,5 @@ func registerMemoryWriters(registry *tool.Registry, a *App, cfg config.Config) {
 	if cfg.Memory.Enabled {
 		archival = a
 	}
-	registry.Register(tool.NewWriteMemoryTool(archival, a))
-	// Retain execution of saved tool calls, but hide this legacy name from models.
-	registry.Register(tool.NewWriteSessionMemoryTool(a))
+	registry.Register(tool.NewWriteMemoryTool(archival))
 }

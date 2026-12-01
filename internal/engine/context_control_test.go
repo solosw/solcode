@@ -18,7 +18,7 @@ func TestAutonomousCompressionCheckpointsAndCachePrefix(t *testing.T) {
 	for _, failSave := range []bool{false, true} {
 		t.Run(map[bool]string{false: "commit", true: "failed commit"}[failSave], func(t *testing.T) {
 			reg := tool.NewRegistry()
-			reg.Register(tool.ContextTools(nil, nil)...)
+			reg.Register(tool.ContextTools(nil)...)
 			raw := strings.Repeat("ARCHIVED_EXACT_EVIDENCE ", 400)
 			history := []sdk.MessageParam{sdk.NewUserMessage(sdk.NewTextBlock("stable prefix")), sdk.NewAssistantMessage(sdk.NewTextBlock(raw)), sdk.NewUserMessage(sdk.NewTextBlock("old requirement")), sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("completed work ", 200)))}
 			var saved agent.Snapshot
@@ -92,7 +92,7 @@ func TestAutonomousCompressionCheckpointsAndCachePrefix(t *testing.T) {
 }
 func TestAutonomousContextBudgetNeverSilentlyTruncates(t *testing.T) {
 	reg := tool.NewRegistry()
-	reg.Register(tool.ContextTools(nil, nil)...)
+	reg.Register(tool.ContextTools(nil)...)
 	client := &midRunClient{}
 	oldCalls := 0
 	eng := NewEngine(Config{Client: client, Tools: reg, MaxContextTokens: 10, CompactMessages: func(_ context.Context, m []sdk.MessageParam) ([]sdk.MessageParam, error) { oldCalls++; return nil, nil }})

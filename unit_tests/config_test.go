@@ -115,7 +115,6 @@ func TestLoadJevSettings(t *testing.T) {
 			"timeout_sec": 45,
 			"route_min_confidence": 0.75,
 			"routing": true,
-			"memory_judge": true,
 			"guardrail": true
 		}
 	}`)
@@ -137,7 +136,7 @@ func TestLoadJevSettings(t *testing.T) {
 	if cfg.Jev.RouteMinConfidence != 0.75 {
 		t.Fatalf("RouteMinConfidence = %v", cfg.Jev.RouteMinConfidence)
 	}
-	if !cfg.Jev.Routing || !cfg.Jev.MemoryJudge || !cfg.Jev.Guardrail {
+	if !cfg.Jev.Routing || !cfg.Jev.Guardrail {
 		t.Fatalf("subsystem toggles = %+v", cfg.Jev)
 	}
 	if !cfg.JevEnabled() {
@@ -203,7 +202,6 @@ func TestEmbeddingNormalizesAndEnabled(t *testing.T) {
 		Type:    "API",
 		Model:   "text-embedding-3-small",
 		APIKey:  "sk-test",
-		Dir:     "/tmp/custom-embeddings",
 	}
 	if err := cfg.Normalize(); err != nil {
 		t.Fatal(err)
@@ -213,10 +211,6 @@ func TestEmbeddingNormalizesAndEnabled(t *testing.T) {
 	}
 	if cfg.Memory.Embedding.BaseURL != "https://api.openai.com/v1" {
 		t.Fatalf("BaseURL = %q", cfg.Memory.Embedding.BaseURL)
-	}
-	wantDir := config.DefaultEmbeddingDir(cfg.WorkDir)
-	if cfg.Memory.Embedding.Dir != wantDir {
-		t.Fatalf("Dir = %q, want fixed %q", cfg.Memory.Embedding.Dir, wantDir)
 	}
 	if cfg.Memory.Embedding.TimeoutSec != 30 {
 		t.Fatalf("TimeoutSec = %d", cfg.Memory.Embedding.TimeoutSec)
@@ -230,16 +224,12 @@ func TestEmbeddingNormalizesAndEnabled(t *testing.T) {
 		Enabled: true,
 		Type:    config.EmbeddingBackendLocal, // legacy alias -> gguf
 		Model:   "embeddinggemma-300m",
-		Dir:     "ignored",
 	}
 	if err := gguf.Normalize(); err != nil {
 		t.Fatal(err)
 	}
 	if gguf.Memory.Embedding.Type != config.EmbeddingBackendGGUF {
 		t.Fatalf("Type = %q, want gguf", gguf.Memory.Embedding.Type)
-	}
-	if gguf.Memory.Embedding.Dir != config.DefaultEmbeddingDir(gguf.WorkDir) {
-		t.Fatalf("gguf Dir = %q", gguf.Memory.Embedding.Dir)
 	}
 	if !strings.HasSuffix(filepath.ToSlash(gguf.Memory.Embedding.ModelPath), "embeddinggemma-300m.gguf") {
 		t.Fatalf("ModelPath = %q", gguf.Memory.Embedding.ModelPath)
@@ -876,15 +866,15 @@ func TestSessionAndMemoryDirsDefaultUnderUserDir(t *testing.T) {
 	cfg := config.Default()
 	cfg.WorkDir = t.TempDir()
 	cfg.Session.Dir = ""
-	cfg.Memory.Dir = ""
+	cfg.Memory.Path = ""
 	if err := cfg.Normalize(); err != nil {
 		t.Fatalf("Normalize() = %v", err)
 	}
 	if cfg.Session.Dir != config.DefaultSessionDir(cfg.WorkDir) {
 		t.Fatalf("expected session dir %q, got %q", config.DefaultSessionDir(cfg.WorkDir), cfg.Session.Dir)
 	}
-	if cfg.Memory.Dir != config.DefaultMemoryDir(cfg.WorkDir) {
-		t.Fatalf("expected memory dir %q, got %q", config.DefaultMemoryDir(cfg.WorkDir), cfg.Memory.Dir)
+	if cfg.Memory.Path != config.DefaultMemoryPath(cfg.WorkDir) {
+		t.Fatalf("expected memory database %q, got %q", config.DefaultMemoryPath(cfg.WorkDir), cfg.Memory.Path)
 	}
 }
 
@@ -899,52 +889,26 @@ func TestMemoryConfigCompactionDefaults(t *testing.T) {
 	if cfg.Memory.CompactionTargetPercent != 15 {
 		t.Fatalf("expected default target 15, got %d", cfg.Memory.CompactionTargetPercent)
 	}
-	if cfg.Memory.TierM1TTLHours != 12 {
-		t.Fatalf("expected default M1 TTL 12, got %d", cfg.Memory.TierM1TTLHours)
-	}
-	if cfg.Memory.TierM2TTLHours != 72 {
-		t.Fatalf("expected default M2 TTL 72, got %d", cfg.Memory.TierM2TTLHours)
-	}
-	if cfg.Memory.PromotionAccessThreshold != 3 {
-		t.Fatalf("expected default promotion access threshold 3, got %d", cfg.Memory.PromotionAccessThreshold)
-	}
-	if cfg.Memory.PromotionConfidence != 0.75 {
-		t.Fatalf("expected default promotion confidence 0.75, got %v", cfg.Memory.PromotionConfidence)
-	}
 	if cfg.Memory.RetrievalContextPercent != 10 || cfg.Memory.RetrievalMinTokens != 10_000 || cfg.Memory.RetrievalMaxTokens != 50_000 {
 		t.Fatalf("unexpected retrieval token defaults: %#v", cfg.Memory)
-	}
-	if cfg.Memory.RetrievalM2Limit != 4 || cfg.Memory.RetrievalM3Limit != 3 || cfg.Memory.RetrievalM4Limit != 3 || cfg.Memory.RetrievalM5Limit != 2 {
-		t.Fatalf("unexpected retrieval tier defaults: %#v", cfg.Memory)
 	}
 	cfg.Memory.CompactionTargetPercent = 95
 	cfg.Memory.CompactionTriggerPercent = 85
 	cfg.Memory.SummaryTriggerPercent = 0
-	cfg.Memory.TierM1TTLHours = 0
-	cfg.Memory.TierM2TTLHours = 0
-	cfg.Memory.PromotionAccessThreshold = 0
-	cfg.Memory.PromotionConfidence = 0
 	cfg.Memory.RetrievalContextPercent = 0
 	cfg.Memory.RetrievalMinTokens = 0
 	cfg.Memory.RetrievalMaxTokens = 0
-	cfg.Memory.RetrievalM2Limit = 0
-	cfg.Memory.RetrievalM3Limit = 0
-	cfg.Memory.RetrievalM4Limit = 0
-	cfg.Memory.RetrievalM5Limit = 0
 	if err := cfg.Normalize(); err != nil {
 		t.Fatalf("Normalize() = %v", err)
 	}
 	if cfg.Memory.CompactionTargetPercent >= cfg.Memory.CompactionTriggerPercent {
 		t.Fatalf("expected target < trigger, got target=%d trigger=%d", cfg.Memory.CompactionTargetPercent, cfg.Memory.CompactionTriggerPercent)
 	}
-	if cfg.Memory.SummaryTriggerPercent != 50 || cfg.Memory.TierM1TTLHours != 12 || cfg.Memory.TierM2TTLHours != 72 || cfg.Memory.PromotionAccessThreshold != 3 || cfg.Memory.PromotionConfidence != 0.75 {
+	if cfg.Memory.SummaryTriggerPercent != 50 {
 		t.Fatalf("memory normalize defaults not restored: %#v", cfg.Memory)
 	}
 	if cfg.Memory.RetrievalContextPercent != 10 || cfg.Memory.RetrievalMinTokens != 10_000 || cfg.Memory.RetrievalMaxTokens != 50_000 {
 		t.Fatalf("retrieval token defaults not restored: %#v", cfg.Memory)
-	}
-	if cfg.Memory.RetrievalM2Limit != 4 || cfg.Memory.RetrievalM3Limit != 3 || cfg.Memory.RetrievalM4Limit != 3 || cfg.Memory.RetrievalM5Limit != 2 {
-		t.Fatalf("retrieval tier defaults not restored: %#v", cfg.Memory)
 	}
 }
 
@@ -952,7 +916,7 @@ func TestSessionAndMemoryRelativeDirsUseWorkDir(t *testing.T) {
 	cfg := config.Default()
 	cfg.WorkDir = t.TempDir()
 	cfg.Session.Dir = "session-data"
-	cfg.Memory.Dir = "memory-data"
+	cfg.Memory.Path = filepath.Join("memory-data", "memory.db")
 	if err := cfg.Normalize(); err != nil {
 		t.Fatalf("Normalize() = %v", err)
 	}
@@ -960,9 +924,9 @@ func TestSessionAndMemoryRelativeDirsUseWorkDir(t *testing.T) {
 	if cfg.Session.Dir != wantSession {
 		t.Fatalf("expected session dir %q, got %q", wantSession, cfg.Session.Dir)
 	}
-	wantMemory := filepath.Join(cfg.WorkDir, "memory-data")
-	if cfg.Memory.Dir != wantMemory {
-		t.Fatalf("expected memory dir %q, got %q", wantMemory, cfg.Memory.Dir)
+	wantMemory := filepath.Join(cfg.WorkDir, "memory-data", "memory.db")
+	if cfg.Memory.Path != wantMemory {
+		t.Fatalf("expected memory database %q, got %q", wantMemory, cfg.Memory.Path)
 	}
 }
 
@@ -1291,7 +1255,7 @@ func TestDefaultSessionDirSanitizesWindowsDrivePath(t *testing.T) {
 	paths := []string{
 		config.ProjectStateDir(workDir),
 		config.DefaultSessionDir(workDir),
-		config.DefaultMemoryDir(workDir),
+		config.DefaultMemoryPath(workDir),
 		config.DefaultTodoPath(workDir),
 		config.DefaultKnowledgeGraphPath(workDir),
 	}
