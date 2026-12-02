@@ -137,7 +137,7 @@ func TestCompressionNetProgressAndOlderFold(t *testing.T) {
 			history := []sdk.MessageParam{
 				sdk.NewUserMessage(sdk.NewTextBlock("Compacted project knowledge: " + strings.Repeat("protected knowledge ", 15000))),
 				sdk.NewAssistantMessage(sdk.NewTextBlock(original)),
-				sdk.NewUserMessage(sdk.NewTextBlock("old completed requirement")),
+				sdk.NewUserMessage(sdk.NewTextBlock("继续")),
 				sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("recent evidence ", 1500))),
 			}
 			state := contextcompression.New()

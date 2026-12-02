@@ -75,12 +75,12 @@ func parseCatalogMetadata(raw json.RawMessage, id string) *catalogMetadata {
 	if i := strings.LastIndex(name, "/"); i >= 0 {
 		name = name[i+1:]
 	}
-	for _, prefix := range []string{"gpt-image-", "dall-e-"} {
+	for _, prefix := range []string{"gpt-image-", "dall-e-", "imagen-", "imagen_", "stable-diffusion", "stable_diffusion", "flux.", "flux-", "sdxl", "playground-v2", "recraft-"} {
 		if strings.HasPrefix(name, prefix) {
 			meta.image = true
 		}
 	}
-	for _, prefix := range []string{"text-embedding-", "jina-embeddings-", "bge-m3", "bge-large-", "bge-base-", "bge-small-", "qwen3-embedding-", "embeddinggemma"} {
+	for _, prefix := range []string{"text-embedding-", "embedding-", "embeddings-", "jina-embeddings-", "jina-clip-v2", "bge-m3", "bge-large-", "bge-base-", "bge-small-", "bge-code-v1", "gte-", "e5-", "multilingual-e5-", "snowflake-arctic-embed", "nomic-embed-", "qwen3-embedding-", "embeddinggemma", "voyage-", "cohere-embed-", "mxbai-embed-", "granite-embedding"} {
 		if strings.HasPrefix(name, prefix) {
 			meta.embedding = true
 		}

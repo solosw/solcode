@@ -97,7 +97,7 @@ func TestRejectsInvalidRangesWithoutMutation(t *testing.T) {
 		}
 	}
 }
-func TestLatestUserRequestCanBeCompressed(t *testing.T) {
+func TestLatestSubstantiveUserRequestIsProtected(t *testing.T) {
 	messages := []sdk.MessageParam{
 		sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("completed earlier work ", 100))),
 		sdk.NewUserMessage(sdk.NewTextBlock(strings.Repeat("current request detail ", 100))),
@@ -114,15 +114,37 @@ func TestLatestUserRequestCanBeCompressed(t *testing.T) {
 			found = true
 		}
 	}
-	if !found {
-		t.Fatalf("latest user request not advertised as compressible: %+v", o)
+	if found {
+		t.Fatalf("latest user request advertised as compressible: %+v", o)
 	}
-	if _, err := s.Compress(Request{Start: "m1", End: "m2", Summary: "Completed work and current request requirements."}); err != nil {
+	if _, err := s.Compress(Request{Start: "m1", End: "m2", Summary: "Completed work."}); err == nil {
+		t.Fatal("latest substantive user request was folded")
+	}
+}
+
+func TestTrivialContinuationDoesNotProtectOlderUserRequest(t *testing.T) {
+	messages := []sdk.MessageParam{
+		sdk.NewUserMessage(sdk.NewTextBlock("original task details")),
+		sdk.NewAssistantMessage(sdk.NewTextBlock(strings.Repeat("completed work ", 100))),
+		sdk.NewUserMessage(sdk.NewTextBlock("继续")),
+		sdk.NewAssistantMessage(sdk.NewToolUseBlock("compress", map[string]any{}, "compress")),
+	}
+	s := New()
+	if err := s.Sync(messages); err != nil {
 		t.Fatal(err)
 	}
-	folded, err := s.Messages()
-	if err != nil || len(folded) != 2 {
-		t.Fatalf("latest request was not folded: %d messages, %v", len(folded), err)
+	o := s.Overview(100000, 0)
+	found := false
+	for _, r := range o.ProtectedRanges {
+		if r.Start == "m1" && r.End == "m1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("latest substantive request was not retained: %+v", o)
+	}
+	if _, err := s.Compress(Request{Start: "m2", End: "m3", Summary: "Completed prior work."}); err != nil {
+		t.Fatal(err)
 	}
 }
 
