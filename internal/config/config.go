@@ -172,7 +172,8 @@ type Config struct {
 	ComputerUse ComputerUseConfig `json:"computer_use,omitempty"`
 	// CodeGraph runs the embedded semantic index automatically unless disabled.
 	CodeGraph CodeGraphConfig `json:"codegraph,omitempty"`
-	// Jev configures the TypeSafe System One decision layer. Off by default.
+	// Jev configures the TypeSafe System One decision layer. Available catalog
+	// models can enable it automatically unless explicitly disabled.
 	Jev JevConfig `json:"jev,omitempty"`
 	// ORT only parses deprecated settings; all app-local inference uses GGUF.
 	ORT ORTConfig `json:"ort,omitempty"`
@@ -319,9 +320,13 @@ type EmbeddingConfig struct {
 // Jev does not generate text or call tools; it answers typed questions with
 // calibrated probabilities. solcode uses it to route skills/tools, classify
 // memories, and gate risky actions. Everything it decides has a deterministic
-// fallback, so leaving it off (the default) changes nothing.
+// fallback. Catalog discovery may enable an available Jev model; an explicit
+// enabled=false keeps it off.
 type JevConfig struct {
-	// Enabled turns on Jev decisions. Activation still depends on Type:
+	automatic  *automaticConfig[JevConfig]
+	enabledSet bool
+	// Enabled turns on Jev decisions. Explicit false disables automatic discovery.
+	// Activation still depends on Type:
 	// api needs a resolvable APIKey; local needs a GGUF filename in ModelsDir.
 	Enabled bool `json:"enabled,omitempty"`
 	// Type selects the backend: "api" (hosted TypeSafe, default) or "local"
@@ -629,11 +634,16 @@ func Load(path string) (Config, error) {
 	return load(path, nil)
 }
 
-// LoadForStartup refreshes catalogs, resolves the active model and verifies
-// automatic embedding candidates. Ordinary Load and Normalize remain local.
+// LoadForStartup refreshes catalogs, resolves models, optionally classifies
+// unknown capabilities with Jev, and verifies automatic embedding candidates.
+// Ordinary Load and Normalize remain local.
 func LoadForStartup(ctx context.Context, path string) (Config, error) {
 	cfg, err := load(path, func(cfg *Config) { cfg.discoverProviderModels(ctx) })
 	if err != nil {
+		return cfg, err
+	}
+	cfg.classifyCatalogModels(ctx)
+	if err := cfg.Normalize(); err != nil {
 		return cfg, err
 	}
 	cfg.verifyAutomaticEmbedding(ctx)

@@ -8,6 +8,17 @@ import (
 // Fork retains only evidence reachable from the selected inheritance window.
 // The child's active view and future folds never mutate its parent's state.
 func (s *State) Fork(messages []sdk.MessageParam) *State {
+	if len(messages) == 0 {
+		next := New()
+		if s != nil {
+			next.NextMessage, next.NextBlock = s.NextMessage, s.NextBlock
+			if s.Version != 0 {
+				next.Version = s.Version
+			}
+			next.Revision = s.Revision
+		}
+		return next
+	}
 	next := s.Clone()
 	next.Nudge = NudgeState{}
 	next.Forced = ForcedState{}
@@ -30,7 +41,7 @@ func (s *State) Fork(messages []sdk.MessageParam) *State {
 	for _, ref := range next.Active {
 		visit(ref)
 	}
-	sources := next.Sources[:0]
+	var sources []Entry
 	for _, entry := range next.Sources {
 		if keep[entry.Ref] {
 			sources = append(sources, entry)
@@ -38,7 +49,7 @@ func (s *State) Fork(messages []sdk.MessageParam) *State {
 	}
 	next.Sources = sources
 	next.sourceIndex = nil
-	blocks := next.Blocks[:0]
+	var blocks []Block
 	for _, block := range next.Blocks {
 		if keep[block.Ref] {
 			blocks = append(blocks, block)

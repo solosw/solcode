@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
@@ -63,9 +64,22 @@ func (s *State) Clone() *State {
 	if s == nil {
 		return New()
 	}
-	b, _ := json.Marshal(s)
-	var out State
-	_ = json.Unmarshal(b, &out)
+	// Archived message payloads are immutable, so snapshots can share their
+	// strings and SDK content. Copy the mutable view and archive containers.
+	out := *s
+	out.Sources = slices.Clone(s.Sources)
+	out.Blocks = slices.Clone(s.Blocks)
+	for i := range out.Blocks {
+		out.Blocks[i].Children = slices.Clone(s.Blocks[i].Children)
+		if view := s.Blocks[i].View; view != nil {
+			copy := *view
+			out.Blocks[i].View = &copy
+		}
+	}
+	out.Active = slices.Clone(s.Active)
+	// Indexes contain pointers into the owning state and are rebuilt lazily.
+	out.sourceIndex = nil
+	out.blockIndex = nil
 	return &out
 }
 func key(m sdk.MessageParam) string {

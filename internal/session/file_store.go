@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -82,6 +83,21 @@ func NewFileStore(dir string) *FileStore {
 	return &FileStore{dir: dir}
 }
 
+// Exists checks the stored path without reading or decoding session contents.
+func (s *FileStore) Exists(ctx context.Context, id SessionID) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	_, err := os.Stat(s.pathFor(id))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat session %q: %w", id, err)
+	}
+	return true, nil
+}
+
 func (s *FileStore) Load(ctx context.Context, id SessionID) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -119,10 +135,6 @@ func (s *FileStore) Save(ctx context.Context, session *Session) error {
 		return fmt.Errorf("create sessions dir: %w", err)
 	}
 	path := s.pathFor(session.Metadata.ID)
-	data, err := json.MarshalIndent(session, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal session %q: %w", session.Metadata.ID, err)
-	}
 	// Replace only after a complete, synced write. Readers see the old or new
 	// snapshot, never truncated JSON. The caller owns the session's writer lock.
 	temp, err := os.CreateTemp(s.dir, ".session-*")
@@ -130,7 +142,11 @@ func (s *FileStore) Save(ctx context.Context, session *Session) error {
 		return fmt.Errorf("create session temporary file: %w", err)
 	}
 	defer os.Remove(temp.Name())
-	if _, err = temp.Write(data); err == nil {
+	writer := bufio.NewWriterSize(temp, 64*1024)
+	if err = writeSessionJSON(writer, session); err == nil {
+		err = writer.Flush()
+	}
+	if err == nil {
 		err = temp.Sync()
 	}
 	closeErr := temp.Close()

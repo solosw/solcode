@@ -21,7 +21,7 @@ func TestForkSourceExcludesCurrentCallAndModeOverlays(t *testing.T) {
 		sdk.NewUserMessage(sdk.NewToolResultBlock("completed", "original read", false)),
 		sdk.NewAssistantMessage(sdk.NewToolUseBlock("unfinished", map[string]any{}, "Task")),
 	}
-	inherited := eng.forkSource(tool.TaskToolName, messages, w)
+	inherited := eng.forkSource(tool.TaskToolName, messages, w, nil)
 	if len(inherited.Messages) != 4 {
 		t.Fatalf("inherited %d messages", len(inherited.Messages))
 	}
@@ -35,7 +35,7 @@ func TestForkSourceExcludesCurrentCallAndModeOverlays(t *testing.T) {
 	if len(inherited.WorkingSet) == 0 {
 		t.Fatal("working set missing")
 	}
-	if other := eng.forkSource("View", messages, w); len(other.Messages) > 0 || len(other.WorkingSet) > 0 {
+	if other := eng.forkSource("View", messages, w, nil); len(other.Messages) > 0 || len(other.WorkingSet) > 0 || other.Compression != nil {
 		t.Fatal("ordinary tool unnecessarily snapshots parent context")
 	}
 }

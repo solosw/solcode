@@ -14,6 +14,7 @@ import (
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
 	"github.com/solosw/solcode/internal/agent"
+	"github.com/solosw/solcode/internal/contextcompression"
 	"github.com/solosw/solcode/internal/session"
 )
 
@@ -47,6 +48,9 @@ func (s *FileStore) Load(ctx context.Context, id agent.AgentID) (*agent.Record, 
 	if r.Status.ID != id || r.Config.ID != id {
 		return nil, fmt.Errorf("agent metadata id mismatch")
 	}
+	if saved.Compression != nil {
+		r.Compression = saved.Compression
+	}
 	r.Messages = saved.Messages
 	r.MessageTimestamps = saved.MessageTimestamps
 	return &r, nil
@@ -57,6 +61,7 @@ func (s *FileStore) Save(ctx context.Context, r *agent.Record) error {
 		return fmt.Errorf("invalid agent id")
 	}
 	meta := *r
+	meta.Compression = nil
 	meta.Messages = nil
 	meta.MessageTimestamps = nil
 	data, err := json.Marshal(meta)
@@ -68,6 +73,7 @@ func (s *FileStore) Save(ctx context.Context, r *agent.Record) error {
 	saved.Metadata.CreatedAt = r.CreatedAt
 	saved.Metadata.UpdatedAt = r.UpdatedAt
 	saved.Subagent = data
+	saved.Compression = r.Compression
 	saved.Messages = r.Messages
 	saved.MessageTimestamps = r.MessageTimestamps
 	for _, run := range r.Runs {
@@ -132,17 +138,63 @@ type forkManifest struct {
 	WorkingSet json.RawMessage `json:"working_set,omitempty"`
 }
 
+// forkID hashes framed records without buffering the complete archive. Counts
+// and the versioned header keep message and archive boundaries unambiguous.
+func forkID(snapshot agent.Snapshot) (string, error) {
+	hash := sha256.New()
+	encoder := json.NewEncoder(hash)
+	var compression *contextcompression.State
+	var sources, blocks, active int
+	if snapshot.Compression != nil {
+		header := *snapshot.Compression
+		header.Sources, header.Blocks, header.Active = nil, nil, nil
+		compression = &header
+		sources, blocks, active = len(snapshot.Compression.Sources), len(snapshot.Compression.Blocks), len(snapshot.Compression.Active)
+	}
+	header := struct {
+		Version                 string
+		Messages                int
+		WorkingSet              json.RawMessage
+		Compression             *contextcompression.State
+		Sources, Blocks, Active int
+	}{"solcode-fork-v2", len(snapshot.Messages), snapshot.WorkingSet, compression, sources, blocks, active}
+	if err := encoder.Encode(header); err != nil {
+		return "", err
+	}
+	for _, message := range snapshot.Messages {
+		if err := encoder.Encode(message); err != nil {
+			return "", err
+		}
+	}
+	if snapshot.Compression != nil {
+		for _, source := range snapshot.Compression.Sources {
+			if err := encoder.Encode(source); err != nil {
+				return "", err
+			}
+		}
+		for _, block := range snapshot.Compression.Blocks {
+			if err := encoder.Encode(block); err != nil {
+				return "", err
+			}
+		}
+		for _, ref := range snapshot.Compression.Active {
+			if err := encoder.Encode(ref); err != nil {
+				return "", err
+			}
+		}
+	}
+	return "fork-" + hex.EncodeToString(hash.Sum(nil)), nil
+}
+
 func (s *FileStore) SaveFork(ctx context.Context, snapshot agent.Snapshot) (string, error) {
-	data, err := json.Marshal(snapshot)
+	id, err := forkID(snapshot)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
-	id := "fork-" + hex.EncodeToString(sum[:])
-	if _, err := s.forks.Load(ctx, session.SessionID(id)); err == nil {
-		return id, nil
-	} else if !session.IsNotFound(err) {
+	if exists, err := s.forks.Exists(ctx, session.SessionID(id)); err != nil {
 		return "", err
+	} else if exists {
+		return id, nil
 	}
 	// Store individual immutable messages, so snapshots taken at different
 	// parent turns share their common prefix instead of duplicating it on disk.
@@ -154,18 +206,19 @@ func (s *FileStore) SaveFork(ctx context.Context, snapshot agent.Snapshot) (stri
 		}
 		sum := sha256.Sum256(data)
 		messageID := session.SessionID("message-" + hex.EncodeToString(sum[:]))
-		if _, err := s.forkMessages.Load(ctx, messageID); session.IsNotFound(err) {
+		if exists, err := s.forkMessages.Exists(ctx, messageID); err != nil {
+			return "", err
+		} else if !exists {
 			content := session.NewSession(messageID, "", "")
 			content.Messages = []sdk.MessageParam{message}
 			if err := s.forkMessages.Save(ctx, content); err != nil {
 				return "", err
 			}
-		} else if err != nil {
-			return "", err
 		}
 		manifest.Messages = append(manifest.Messages, string(messageID))
 	}
 	saved := session.NewSession(session.SessionID(id), "", "")
+	saved.Compression = snapshot.Compression
 	saved.Subagent, err = json.Marshal(manifest)
 	if err != nil {
 		return "", err
@@ -186,12 +239,12 @@ func (s *FileStore) LoadFork(ctx context.Context, id string) (agent.Snapshot, er
 		return agent.Snapshot{}, err
 	}
 	if manifest.Version == 0 {
-		return agent.Snapshot{Messages: saved.Messages, WorkingSet: saved.Subagent}, nil
+		return agent.Snapshot{Compression: saved.Compression, Messages: saved.Messages, WorkingSet: saved.Subagent}, nil
 	}
 	if manifest.Version != 1 {
 		return agent.Snapshot{}, fmt.Errorf("unsupported fork snapshot version %d", manifest.Version)
 	}
-	snapshot := agent.Snapshot{WorkingSet: manifest.WorkingSet}
+	snapshot := agent.Snapshot{Compression: saved.Compression, WorkingSet: manifest.WorkingSet}
 	for _, messageID := range manifest.Messages {
 		if !agent.ValidID(messageID) {
 			return agent.Snapshot{}, fmt.Errorf("invalid fork message reference")

@@ -994,12 +994,8 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			}
 			toolEnv := ToolEnv{
 				UseContext: &tool.UseContext{
-					SessionID: nonEmpty(runReq.SessionID, string(cfg.ID)),
-					ParentContext: func() agent.Snapshot {
-						snapshot := e.forkSource(use.Name, messages, workingSet)
-						snapshot.Compression = compression.Fork(snapshot.Messages)
-						return snapshot
-					}(),
+					SessionID:         nonEmpty(runReq.SessionID, string(cfg.ID)),
+					ParentContext:     e.forkSource(use.Name, messages, workingSet, compression),
 					MessageID:         use.ID,
 					RunID:             cfg.RunID,
 					WorkDir:           cfg.WorkDir,

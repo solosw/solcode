@@ -3,12 +3,13 @@ package engine
 import (
 	sdk "github.com/anthropics/anthropic-sdk-go"
 	"github.com/solosw/solcode/internal/agent"
+	"github.com/solosw/solcode/internal/contextcompression"
 	contextmessage "github.com/solosw/solcode/internal/message"
 	"github.com/solosw/solcode/internal/session"
 	"github.com/solosw/solcode/internal/tool"
 )
 
-func (e *Engine) forkSource(name string, messages []sdk.MessageParam, w *WorkingSet) agent.Snapshot {
+func (e *Engine) forkSource(name string, messages []sdk.MessageParam, w *WorkingSet, compression *contextcompression.State) agent.Snapshot {
 	if e.config.Tools != nil {
 		if selected := e.config.Tools.Find(name); selected != nil {
 			name = selected.Name()
@@ -40,5 +41,5 @@ func (e *Engine) forkSource(name string, messages []sdk.MessageParam, w *Working
 			inherited = append(inherited, sdk.NewUserMessage(retained...))
 		}
 	}
-	return agent.Snapshot{Messages: inherited, WorkingSet: w.Snapshot()}
+	return agent.Snapshot{Messages: inherited, WorkingSet: w.Snapshot(), Compression: compression.Fork(inherited)}
 }
