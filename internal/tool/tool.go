@@ -66,6 +66,12 @@ type UseContext struct {
 	// CaptureCheckpoint records turn-start file content for code-only rewind.
 	// content == nil means the file did not exist.
 	CaptureCheckpoint func(path string, content *string)
+	// PrepareCheckpoint propagates disk-baseline capture failures before mutation.
+	PrepareCheckpoint     func(path string, content *string) error
+	CheckCheckpoint       func() error
+	FingerprintExcludeDir string
+	// CaptureBaselineCheckpoint promotes a disk-backed turn-start snapshot.
+	CaptureBaselineCheckpoint func(path string, existed bool) error
 	// UncaptureCheckpoint removes a path from the active turn checkpoint when
 	// a later net-diff against the turn-start baseline shows no remaining change.
 	UncaptureCheckpoint func(path string)

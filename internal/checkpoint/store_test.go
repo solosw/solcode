@@ -1,10 +1,13 @@
 package checkpoint
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func TestStoreCaptureDedupAndRestore(t *testing.T) {
@@ -71,6 +74,160 @@ func TestStoreCaptureDedupAndRestore(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(work, "b.txt")); !os.IsNotExist(err) {
 		t.Fatalf("b.txt should be deleted, err=%v", err)
+	}
+}
+
+func TestStoreDiskBaselineLifecycle(t *testing.T) {
+	work := t.TempDir()
+	store, err := NewStore(t.TempDir(), "main", work, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := store.BeginTurn("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"a.txt", "b.txt", "c.txt"} {
+		if err := store.SaveBaseline(turn, path, strings.NewReader("original "+path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if files := store.TurnFiles(turn); len(files) != 0 {
+		t.Fatal("unchanged baseline files were captured")
+	}
+	for _, path := range []string{"a.txt", "b.txt"} {
+		if err := store.CaptureBaseline(turn, path, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Uncapture("a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CaptureBaseline(turn, "c.txt", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndTurn(turn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(store.turnDir(turn), "baseline")); !os.IsNotExist(err) {
+		t.Fatalf("baseline not cleaned: %v", err)
+	}
+	cp, err := store.Load(turn)
+	if err != nil || len(cp.Files) != 2 {
+		t.Fatalf("checkpoint=%+v err=%v", cp, err)
+	}
+	for _, file := range cp.Files {
+		if file.Content == nil || *file.Content != "original "+file.Path {
+			t.Fatalf("payload lost or overwritten after uncapture: %+v", file)
+		}
+	}
+	next, err := store.BeginTurn("next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveBaseline(next, "next.txt", strings.NewReader("next")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndTurn(turn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(store.baselinePath(next, "next.txt")); err != nil {
+		t.Fatalf("old cleanup deleted new baseline: %v", err)
+	}
+	if _, err := os.Stat(store.turnDir(turn)); !os.IsNotExist(err) {
+		t.Fatalf("retention did not prune old turn: %v", err)
+	}
+	if err := store.CaptureBaseline(turn, "a.txt", true); err == nil {
+		t.Fatal("stale turn captured into newer checkpoint")
+	}
+	if err := store.EndTurn(next); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreStreamingBaselineRestoreAndReadFailure(t *testing.T) {
+	work := t.TempDir()
+	store, err := NewStore(t.TempDir(), "main", work, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := store.BeginTurn("streamed originals")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originals := map[string]string{"large.txt": strings.Repeat("original bytes\n", 10000), "empty.txt": ""}
+	for path, text := range originals {
+		// A plain Reader exercises the streaming copy, including multiple blocks.
+		if err := store.SaveBaseline(turn, path, struct{ io.Reader }{strings.NewReader(text)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, path), []byte("changed"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CaptureBaseline(turn, path, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.SaveBaseline(turn, "failed.txt", strings.NewReader("previous bytes")); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("source read failed")
+	partial := io.MultiReader(strings.NewReader("incomplete bytes"), iotest.ErrReader(failure))
+	if err := store.SaveBaseline(turn, "failed.txt", partial); !errors.Is(err, failure) {
+		t.Fatalf("read error lost: %v", err)
+	}
+	if _, err := os.Stat(store.baselinePath(turn, "failed.txt")); !os.IsNotExist(err) {
+		t.Fatalf("failed copy left a baseline: %v", err)
+	}
+	if err := store.CaptureBaseline(turn, "failed.txt", true); err == nil {
+		t.Fatal("partial baseline promoted into undo")
+	}
+	if err := store.EndTurn(turn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RestoreFiles(turn); err != nil {
+		t.Fatal(err)
+	}
+	for path, text := range originals {
+		data, err := os.ReadFile(filepath.Join(work, path))
+		if err != nil || string(data) != text {
+			t.Fatalf("restored content incorrect for %s: err=%v", path, err)
+		}
+	}
+}
+
+func TestStoreBaselineReplacementDoesNotDeleteOtherStore(t *testing.T) {
+	dir, work := t.TempDir(), t.TempDir()
+	first, err := NewStore(dir, "main", work, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := first.BeginTurn("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.SaveBaseline(turn, "a.txt", strings.NewReader("first")); err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewStore(dir, "main", work, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := second.BeginTurn("second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first.baselinePath(turn, "a.txt")); err != nil {
+		t.Fatalf("opening another store removed live baseline: %v", err)
+	}
+	if err := second.SaveBaseline(next, "b.txt", strings.NewReader("second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.EndTurn(turn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(second.baselinePath(next, "b.txt")); err != nil {
+		t.Fatalf("other turn cleanup removed baseline: %v", err)
 	}
 }
 

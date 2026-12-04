@@ -16,7 +16,7 @@ func (s *Server) replayPersistedSubagents(ctx context.Context, root *acpSession)
 	if !root.subagentsEnabled || root.application.Coordinator == nil {
 		return nil
 	}
-	records, err := root.application.Coordinator.Records(ctx, agent.Scope{WorkDir: root.workDir})
+	records, err := root.application.Coordinator.ReplayRecords(ctx, agent.Scope{WorkDir: root.workDir})
 	if err != nil {
 		return fmt.Errorf("restore subagents: %w", err)
 	}
@@ -35,6 +35,11 @@ func (s *Server) replayPersistedSubagents(ctx context.Context, root *acpSession)
 		remaining := make([]*agent.Record, 0, len(records))
 		restored := false
 		for _, record := range records {
+			// Bound automatic history replay, including nested children, before
+			// loading another transcript. Older records remain available on disk.
+			if len(root.subagents) >= 10 {
+				return nil
+			}
 			key := string(record.Status.ID)
 			if key == "" || root.subagents[key] != nil {
 				continue
@@ -49,6 +54,28 @@ func (s *Server) replayPersistedSubagents(ctx context.Context, root *acpSession)
 			if len(visible) == 0 {
 				remaining = append(remaining, record)
 				continue
+			}
+			// Only materialize a selected child. The discovery set contains no history.
+			replay, err := root.application.Coordinator.ReplayRecord(ctx, record.Status.ID, agent.Scope{WorkDir: root.workDir})
+			if err != nil {
+				return fmt.Errorf("restore subagent %q: %w", record.Status.ID, err)
+			}
+			// A reusable agent may have changed while discovery was reading. Recheck
+			// ownership before using its transcript or the legacy all-runs fallback.
+			runs = subagentReplayRuns(replay)
+			visible = nil
+			for _, run := range runs {
+				if subagentRunBelongsToRoot(root, run, byID) {
+					visible = append(visible, run)
+				}
+			}
+			if len(visible) == 0 {
+				continue
+			}
+			// Keep refreshed ancestry for descendants without retaining the transcript.
+			*record = agent.Record{Config: replay.Config, Status: replay.Status, UpdatedAt: replay.UpdatedAt}
+			for _, run := range replay.Runs {
+				record.Runs = append(record.Runs, agent.RunRecord{ID: run.ID, ParentID: run.ParentID, ParentSessionID: run.ParentSessionID, StartedAt: run.StartedAt})
 			}
 			latest := visible[len(visible)-1]
 			parentID := root.id
@@ -65,7 +92,7 @@ func (s *Server) replayPersistedSubagents(ctx context.Context, root *acpSession)
 				visibleIDs[run.ID] = true
 				child.runs[run.ID] = true
 			}
-			history := subagentReplayMessages(record, visibleIDs, len(visible) == len(runs))
+			history := subagentReplayMessages(replay, visibleIDs, len(visible) == len(runs))
 			for _, run := range visible {
 				hasText := false
 				for _, update := range sessionHistoryUpdates(&session.Session{Messages: history[run.ID]}) {
@@ -85,11 +112,11 @@ func (s *Server) replayPersistedSubagents(ctx context.Context, root *acpSession)
 			}
 			state := latest.State
 			result := latest.Result
-			if latest.ID == record.Status.RunID {
-				state, result = record.Status.State, record.Result
+			if latest.ID == replay.Status.RunID {
+				state, result = replay.Status.State, replay.Result
 			}
 			// An older, unfinished run cannot be live once a later run superseded it.
-			if latest.ID != record.Status.RunID && (state == agent.AgentRunning || state == agent.AgentWaitingPermission || state == agent.AgentWaitingParent) {
+			if latest.ID != replay.Status.RunID && (state == agent.AgentRunning || state == agent.AgentWaitingPermission || state == agent.AgentWaitingParent) {
 				state = agent.AgentInterrupted
 			}
 			restoredState := &SubagentState{State: "idle", StopReason: StopReasonEndTurn}

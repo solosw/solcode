@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -12,14 +15,17 @@ import (
 
 // checkpointState holds the active session's file snapshot store.
 type checkpointState struct {
-	mu    sync.Mutex
-	store *checkpoint.Store
-	id    string
-	dir   string
+	mu      sync.Mutex
+	store   *checkpoint.Store
+	id      string
+	dir     string
+	workDir string
 	// baseline is the workdir fingerprint taken at BeginTurn. Bash checkpoint
 	// diffs compare against this turn-start snapshot so create-then-delete
 	// temps within the turn are not recorded.
-	baseline map[string]tool.FileFingerprint
+	baseline    map[string]tool.FileFingerprint
+	unavailable map[string]bool // true: scan failure; false: intentionally ignored
+	turn        int
 }
 
 func (a *App) checkpointSessionDir() string {
@@ -51,7 +57,7 @@ func (a *App) ensureCheckpointStore(sessionID, workDir string) (*checkpoint.Stor
 
 	a.ckpt.mu.Lock()
 	defer a.ckpt.mu.Unlock()
-	if a.ckpt.store != nil && a.ckpt.id == sessionID && a.ckpt.dir == dir {
+	if a.ckpt.store != nil && a.ckpt.id == sessionID && a.ckpt.dir == dir && a.ckpt.workDir == workDir {
 		return a.ckpt.store, nil
 	}
 	store, err := checkpoint.NewStore(dir, sessionID, workDir, checkpoint.DefaultRetainTurns)
@@ -61,29 +67,241 @@ func (a *App) ensureCheckpointStore(sessionID, workDir string) (*checkpoint.Stor
 	a.ckpt.store = store
 	a.ckpt.id = sessionID
 	a.ckpt.dir = dir
+	a.ckpt.workDir = workDir
 	a.ckpt.baseline = nil
 	return store, nil
 }
 
-func (a *App) beginCheckpointTurn(sessionID, workDir, prompt string) {
-	if a == nil {
-		return
-	}
+func (a *App) beginCheckpointTurn(sessionID, workDir, prompt string) (func(), error) {
+	_, end, err := a.beginCheckpointRun(context.Background(), sessionID, workDir, prompt)
+	return end, err
+}
+
+func (a *App) beginCheckpointRun(ctx context.Context, sessionID, workDir, prompt string) (context.Context, func(), error) {
 	store, err := a.ensureCheckpointStore(sessionID, workDir)
-	if err != nil || store == nil {
-		return
+	if err != nil {
+		return nil, nil, err
 	}
-	_, _ = store.BeginTurn(prompt)
+	a.ckpt.mu.Lock()
+	if a.ckpt.store != store {
+		a.ckpt.mu.Unlock()
+		return nil, nil, fmt.Errorf("checkpoint session changed before turn start")
+	}
+	turn, err := store.BeginTurn(prompt)
+	if err == nil {
+		a.ckpt.baseline = nil
+		a.ckpt.unavailable = nil
+		a.ckpt.turn = turn
+	}
+	a.ckpt.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
 	if workDir == "" {
 		workDir = a.Config.WorkDir
 	}
-	snap, err := tool.SnapshotWorkDir(workDir, tool.FingerprintOptions{}, true)
-	if err != nil || snap == nil {
-		snap = map[string]tool.FileFingerprint{}
+	end := func() {
+		a.ckpt.mu.Lock()
+		if a.ckpt.store == store && a.ckpt.turn == turn {
+			a.ckpt.baseline = nil
+			a.ckpt.unavailable = nil
+		}
+		a.ckpt.mu.Unlock()
+		_ = store.EndTurn(turn)
+	}
+	unavailable := make(map[string]bool)
+	snap, err := tool.SnapshotWorkDir(workDir, tool.FingerprintOptions{
+		ExcludeDir:  store.Root(),
+		Unavailable: func(path string) { unavailable[path] = true },
+		Ignored:     func(path string) { unavailable[path] = false },
+		ContentSink: func(path string, content io.Reader) error {
+			return store.SaveBaseline(turn, path, content)
+		},
+	}, true)
+	if err != nil {
+		end()
+		return nil, nil, err
 	}
 	a.ckpt.mu.Lock()
+	if a.ckpt.store != store || a.ckpt.turn != turn {
+		a.ckpt.mu.Unlock()
+		end()
+		return nil, nil, fmt.Errorf("checkpoint session changed during turn snapshot")
+	}
 	a.ckpt.baseline = snap
+	a.ckpt.unavailable = unavailable
 	a.ckpt.mu.Unlock()
+	uctx := &tool.UseContext{}
+	a.bindCheckpointTurn(uctx, store, turn, snap, unavailable, workDir)
+	binding := checkpointBinding{
+		baseline: uctx.FingerprintBaseline, excludeDir: uctx.FingerprintExcludeDir,
+		capture: uctx.CaptureCheckpoint, prepare: uctx.PrepareCheckpoint,
+		check: uctx.CheckCheckpoint, promote: uctx.CaptureBaselineCheckpoint,
+		uncapture: uctx.UncaptureCheckpoint, paths: uctx.ListCheckpointPaths,
+	}
+	return context.WithValue(ctx, checkpointRunKey{}, binding), end, nil
+}
+
+type checkpointRunKey struct{}
+
+// checkpointBinding contains only the turn identity and its file callbacks.
+// Context values are inherited by detached child runs, including after cancellation.
+type checkpointBinding struct {
+	baseline   map[string]tool.FileFingerprint
+	excludeDir string
+	capture    func(string, *string)
+	prepare    func(string, *string) error
+	check      func() error
+	promote    func(string, bool) error
+	uncapture  func(string)
+	paths      func() []string
+}
+
+func (a *App) bindRunCheckpoint(ctx context.Context, uctx *tool.UseContext) {
+	binding, _ := ctx.Value(checkpointRunKey{}).(checkpointBinding)
+	uctx.FingerprintBaseline = binding.baseline
+	uctx.FingerprintExcludeDir = binding.excludeDir
+	uctx.CaptureCheckpoint = binding.capture
+	uctx.PrepareCheckpoint = binding.prepare
+	uctx.CheckCheckpoint = binding.check
+	uctx.CaptureBaselineCheckpoint = binding.promote
+	uctx.UncaptureCheckpoint = binding.uncapture
+	uctx.ListCheckpointPaths = binding.paths
+}
+
+// bindCheckpoint takes one snapshot of the store, turn, map and callbacks. Old
+// tools may finish after cancellation; their callbacks must never target a new turn.
+func (a *App) bindCheckpoint(uctx *tool.UseContext) {
+	a.ckpt.mu.Lock()
+	store, turn, baseline, unavailable, workDir := a.ckpt.store, a.ckpt.turn, a.ckpt.baseline, a.ckpt.unavailable, a.ckpt.workDir
+	a.ckpt.mu.Unlock()
+	a.bindCheckpointTurn(uctx, store, turn, baseline, unavailable, workDir)
+}
+
+func (a *App) bindCheckpointTurn(uctx *tool.UseContext, store *checkpoint.Store, turn int, baseline map[string]tool.FileFingerprint, unavailable map[string]bool, workDir string) {
+	uctx.FingerprintBaseline = baseline
+	uctx.CaptureCheckpoint = nil
+	uctx.PrepareCheckpoint = nil
+	uctx.CheckCheckpoint = nil
+	uctx.CaptureBaselineCheckpoint = nil
+	uctx.UncaptureCheckpoint = nil
+	uctx.ListCheckpointPaths = nil
+	if store != nil {
+		uctx.FingerprintExcludeDir = store.Root()
+	}
+	if baseline == nil {
+		return
+	}
+	withTurn := func(fn func() error) error {
+		a.ckpt.mu.Lock()
+		defer a.ckpt.mu.Unlock()
+		if a.ckpt.store != store || a.ckpt.turn != turn || a.ckpt.baseline == nil {
+			return fmt.Errorf("checkpoint turn %d is no longer active", turn)
+		}
+		return fn()
+	}
+	uctx.CheckCheckpoint = func() error { return withTurn(func() error { return nil }) }
+	captureTurnStart := func(path string) error {
+		rel := path
+		if filepath.IsAbs(path) {
+			var err error
+			rel, err = filepath.Rel(workDir, path)
+			if err != nil {
+				return err
+			}
+		}
+		rel = filepath.Clean(rel)
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("checkpoint path is outside workdir: %q", path)
+		}
+		if fp, ok := baseline[filepath.ToSlash(rel)]; ok && fp.Exists {
+			return store.CaptureBaseline(turn, path, true)
+		}
+		for check := filepath.ToSlash(filepath.Clean(rel)); ; check = filepath.ToSlash(filepath.Dir(check)) {
+			if _, excluded := unavailable[check]; excluded {
+				return fmt.Errorf("turn-start content is unavailable for %q", path)
+			}
+			if check == "." || check == "/" {
+				break
+			}
+		}
+		return store.CaptureBaseline(turn, path, false)
+	}
+	prepare := func(path string, content *string) error {
+		return withTurn(func() error {
+			rel := path
+			if filepath.IsAbs(path) {
+				var err error
+				rel, err = filepath.Rel(workDir, path)
+				if err != nil {
+					return err
+				}
+			}
+			rel = filepath.Clean(rel)
+			if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				// The store does not track outside paths; explicit tools previously still ran.
+				return nil
+			}
+			if fp, ok := baseline[filepath.ToSlash(rel)]; ok && fp.Exists {
+				return store.CaptureBaseline(turn, path, true)
+			}
+			if tool.FingerprintPathIgnored(workDir, path, store.Root()) {
+				return store.Capture(path, content)
+			}
+			for check := filepath.ToSlash(rel); ; check = filepath.ToSlash(filepath.Dir(check)) {
+				if unknown, ok := unavailable[check]; ok {
+					if unknown {
+						return fmt.Errorf("turn-start content is unavailable for %q", path)
+					}
+					return store.Capture(path, content)
+				}
+				if check == "." {
+					break
+				}
+			}
+			return captureTurnStart(path)
+		})
+	}
+	uctx.PrepareCheckpoint = prepare
+	uctx.CaptureCheckpoint = func(path string, content *string) { _ = prepare(path, content) }
+	uctx.CaptureBaselineCheckpoint = func(path string, _ bool) error {
+		return withTurn(func() error { return captureTurnStart(path) })
+	}
+	uctx.UncaptureCheckpoint = func(path string) {
+		_ = withTurn(func() error {
+			if tool.FingerprintPathIgnored(workDir, path, store.Root()) {
+				return nil
+			}
+			rel, err := filepath.Rel(workDir, path)
+			if err != nil {
+				return err
+			}
+			for check := filepath.ToSlash(rel); ; check = filepath.ToSlash(filepath.Dir(check)) {
+				if _, ok := unavailable[check]; ok {
+					return nil
+				}
+				if check == "." {
+					break
+				}
+			}
+			return store.Uncapture(path)
+		})
+	}
+	uctx.ListCheckpointPaths = func() []string {
+		var files []string
+		_ = withTurn(func() error { files = store.TurnFiles(turn); return nil })
+		return files
+	}
+}
+
+func (a *App) captureBaselineCheckpoint(path string, existed bool) error {
+	a.ckpt.mu.Lock()
+	store, turn := a.ckpt.store, a.ckpt.turn
+	a.ckpt.mu.Unlock()
+	if store == nil {
+		return fmt.Errorf("checkpoint store is unavailable")
+	}
+	return store.CaptureBaseline(turn, path, existed)
 }
 
 func (a *App) fingerprintBaseline() map[string]tool.FileFingerprint {
@@ -99,13 +317,11 @@ func (a *App) captureCheckpoint(path string, content *string) {
 	if a == nil {
 		return
 	}
-	a.ckpt.mu.Lock()
-	store := a.ckpt.store
-	a.ckpt.mu.Unlock()
-	if store == nil {
-		return
+	uctx := &tool.UseContext{}
+	a.bindCheckpoint(uctx)
+	if uctx.PrepareCheckpoint != nil {
+		_ = uctx.PrepareCheckpoint(path, content)
 	}
-	_ = store.Capture(path, content)
 }
 
 func (a *App) uncaptureCheckpoint(path string) {

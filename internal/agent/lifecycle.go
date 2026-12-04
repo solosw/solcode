@@ -1,11 +1,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -14,13 +15,47 @@ import (
 )
 
 func cloneRecord(r *Record) (*Record, error) {
-	b, err := json.Marshal(r)
-	if err != nil {
-		return nil, err
+	if r == nil {
+		return &Record{}, nil
 	}
-	var out Record
-	err = json.Unmarshal(b, &out)
-	return &out, err
+	out := *r
+	if r.Compression != nil {
+		out.Compression = r.Compression.Clone()
+	}
+	out.Config.AllowedTools = slices.Clone(r.Config.AllowedTools)
+	// These are execution-only inputs, excluded from persisted records.
+	out.Config.ParentContext = Snapshot{}
+	out.Config.RecoveryNote = ""
+	// Message payloads are immutable; checkpoint updates replace whole messages.
+	out.Messages = slices.Clone(r.Messages)
+	out.MessageTimestamps = slices.Clone(r.MessageTimestamps)
+	out.Context = slices.Clone(r.Context)
+	out.WorkingSet = bytes.Clone(r.WorkingSet)
+	out.Events = slices.Clone(r.Events)
+	out.Runs = slices.Clone(r.Runs)
+	for i := range out.Runs {
+		out.Runs[i].AllowedTools = slices.Clone(r.Runs[i].AllowedTools)
+		if r.Runs[i].EndedAt != nil {
+			ended := *r.Runs[i].EndedAt
+			out.Runs[i].EndedAt = &ended
+		}
+	}
+	if r.Status.EndedAt != nil {
+		ended := *r.Status.EndedAt
+		out.Status.EndedAt = &ended
+	}
+	out.ParentRequests = slices.Clone(r.ParentRequests)
+	for i := range out.ParentRequests {
+		if r.ParentRequests[i].AnsweredAt != nil {
+			answered := *r.ParentRequests[i].AnsweredAt
+			out.ParentRequests[i].AnsweredAt = &answered
+		}
+		if r.ParentRequests[i].CancelledAt != nil {
+			cancelled := *r.ParentRequests[i].CancelledAt
+			out.ParentRequests[i].CancelledAt = &cancelled
+		}
+	}
+	return &out, nil
 }
 
 func active(a *runningAgent) bool {

@@ -1,6 +1,7 @@
 package tokenest
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -31,6 +32,8 @@ var (
 	textCodecOnce sync.Once
 	textCodec     tokenizer.Codec
 	textCodecErr  error
+	textCountsMu  sync.Mutex
+	textCounts    = make(map[[sha256.Size]byte]int)
 )
 
 func getTextCodec() (tokenizer.Codec, error) {
@@ -52,10 +55,33 @@ func Text(text string) int {
 	if err != nil || codec == nil {
 		return fallbackTextTokens(text)
 	}
-	n, err := codec.Count(text)
+	// Repeated system/tool descriptions are expensive to tokenize. Store only
+	// fixed-size digests and counts so the cache cannot retain prompt bodies.
+	hasher := sha256.New()
+	var chunk [4096]byte
+	for remaining := text; remaining != ""; {
+		n := copy(chunk[:], remaining)
+		_, _ = hasher.Write(chunk[:n])
+		remaining = remaining[n:]
+	}
+	var key [sha256.Size]byte
+	hasher.Sum(key[:0])
+	textCountsMu.Lock()
+	n, cached := textCounts[key]
+	textCountsMu.Unlock()
+	if cached {
+		return n
+	}
+	n, err = codec.Count(text)
 	if err != nil || n < 0 {
 		return fallbackTextTokens(text)
 	}
+	textCountsMu.Lock()
+	if len(textCounts) >= 256 {
+		clear(textCounts)
+	}
+	textCounts[key] = n
+	textCountsMu.Unlock()
 	return n
 }
 

@@ -1,8 +1,8 @@
 package session
 
 import (
+	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -82,26 +82,49 @@ func NewFileStore(dir string) *FileStore {
 	return &FileStore{dir: dir}
 }
 
+// Exists checks the stored path without reading or decoding session contents.
+func (s *FileStore) Exists(ctx context.Context, id SessionID) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	_, err := os.Stat(s.pathFor(id))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat session %q: %w", id, err)
+	}
+	return true, nil
+}
+
 func (s *FileStore) Load(ctx context.Context, id SessionID) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	path := s.pathFor(id)
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, NotFoundError{ID: id}
 		}
 		return nil, fmt.Errorf("read session %q: %w", id, err)
 	}
-	var session Session
-	if err := json.Unmarshal(data, &session); err != nil {
+	session, err := readSession(ctx, file, false)
+	if err == nil && session.Compression != nil {
+		_, err = session.Compression.Messages()
+	}
+	if err != nil {
+		file.Close()
 		return nil, fmt.Errorf("parse session %q: %w", id, err)
 	}
+	if session.Compression == nil || len(session.Compression.Sources) == 0 {
+		file.Close()
+	}
+	// Cold entries retain file; os.File closes it when the last snapshot is GCed.
 	if session.Metadata.ID == "" {
 		session.Metadata.ID = id
 	}
-	return &session, nil
+	return session, nil
 }
 
 func (s *FileStore) Save(ctx context.Context, session *Session) error {
@@ -119,10 +142,6 @@ func (s *FileStore) Save(ctx context.Context, session *Session) error {
 		return fmt.Errorf("create sessions dir: %w", err)
 	}
 	path := s.pathFor(session.Metadata.ID)
-	data, err := json.MarshalIndent(session, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal session %q: %w", session.Metadata.ID, err)
-	}
 	// Replace only after a complete, synced write. Readers see the old or new
 	// snapshot, never truncated JSON. The caller owns the session's writer lock.
 	temp, err := os.CreateTemp(s.dir, ".session-*")
@@ -130,7 +149,11 @@ func (s *FileStore) Save(ctx context.Context, session *Session) error {
 		return fmt.Errorf("create session temporary file: %w", err)
 	}
 	defer os.Remove(temp.Name())
-	if _, err = temp.Write(data); err == nil {
+	writer := bufio.NewWriterSize(temp, 64*1024)
+	if err = writeSessionJSON(writer, session); err == nil {
+		err = writer.Flush()
+	}
+	if err == nil {
 		err = temp.Sync()
 	}
 	closeErr := temp.Close()
@@ -157,7 +180,15 @@ func (s *FileStore) Save(ctx context.Context, session *Session) error {
 }
 
 func (s *FileStore) List(ctx context.Context) ([]Metadata, error) {
-	return s.ListMatching(ctx, nil)
+	summaries, err := s.ListSummaries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	metas := make([]Metadata, 0, len(summaries))
+	for _, summary := range summaries {
+		metas = append(metas, summary.Metadata)
+	}
+	return metas, nil
 }
 
 // ListMatching filters the loaded sessions before returning their metadata.

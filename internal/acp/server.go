@@ -389,22 +389,24 @@ func (s *Server) handleSessionList(ctx context.Context, msg jsonrpcMessage) erro
 			continue
 		}
 		seenDirs[dir] = true
-		entries, err := session.NewFileStore(dir).ListMatching(ctx, func(saved *session.Session) bool {
-			if len(saved.Subagent) != 0 || !filepath.IsAbs(saved.Metadata.WorkDir) ||
-				(params.Cwd != "" && filepath.Clean(saved.Metadata.WorkDir) != filepath.Clean(params.Cwd)) {
-				return false
-			}
-			if len(saved.Messages) != 0 {
-				return true
-			}
-			// An accepted ACP v2 prompt can be replayable before the first transcript checkpoint.
-			prompts, _ := readV2Prompts(dir, string(saved.Metadata.ID))
-			return len(prompts) != 0
-		})
+		entries, err := session.NewFileStore(dir).ListSummaries(ctx)
 		if err != nil {
 			return s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
 		}
-		metas = append(metas, entries...)
+		for _, saved := range entries {
+			if saved.HasSubagent || !filepath.IsAbs(saved.Metadata.WorkDir) ||
+				(params.Cwd != "" && filepath.Clean(saved.Metadata.WorkDir) != filepath.Clean(params.Cwd)) {
+				continue
+			}
+			if !saved.HasMessages {
+				// An accepted ACP v2 prompt can be replayable before the first transcript checkpoint.
+				prompts, _ := readV2Prompts(dir, string(saved.Metadata.ID))
+				if len(prompts) == 0 {
+					continue
+				}
+			}
+			metas = append(metas, saved.Metadata)
+		}
 	}
 	sort.SliceStable(metas, func(i, j int) bool { return metas[i].UpdatedAt.After(metas[j].UpdatedAt) })
 	type listedSession struct {

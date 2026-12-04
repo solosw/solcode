@@ -281,6 +281,7 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 	engineCfg.ShouldInjectWorkingSet = jev.shouldInjectWorkingSet()
 	engineCfg.Guardrail = jev.guardrail()
 	engineCfg.TerminalRunner = options.terminalRunner
+	engineCfg.BindCheckpoint = application.bindRunCheckpoint
 	application.configureContextCompression(&engineCfg)
 	engineCfg.AskUserAutoSelect = application.askUserAutoSelect
 	engineCfg.SolAPI = application.handleSolAPI
@@ -588,6 +589,7 @@ func (a *App) SwitchModel(cfg config.Config) error {
 	a.Permissions.SetBypassSubagents(cfg.Permissions.BypassSubagents)
 	a.Client = client
 	ec := engineConfig(cfg, client, a.Hooks, a.Tools, a.Permissions, a.onTextDelta, a.onThinkingDelta, a.onToolStart, a.onToolDone, a.emitUsage, a.onStatus, a.onAgentProgress, a.onAskUser, a.textFileSystem, a.queuedPrompts, newFileChangeRecorder(a.ChangeGraph), a.captureCheckpoint, a.uncaptureCheckpoint, a.listCheckpointPaths, a.fingerprintBaseline, a.compactMessagesMidRun)
+	ec.BindCheckpoint = a.bindRunCheckpoint
 	a.configureContextCompression(&ec)
 	ec.TerminalRunner = a.terminalRunner
 	ec.OnTodosUpdated = a.recordTodoSessionMemory
@@ -688,6 +690,7 @@ func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) er
 	registry.Register(tool.ContextTools(contextMemory)...)
 	registerMemoryWriters(registry, a, cfg)
 	engineCfg := engineConfig(cfg, a.Client, a.Hooks, a.Tools, a.Permissions, a.onTextDelta, a.onThinkingDelta, a.onToolStart, a.onToolDone, a.emitUsage, a.onStatus, a.onAgentProgress, a.onAskUser, a.textFileSystem, a.queuedPrompts, newFileChangeRecorder(a.ChangeGraph), a.captureCheckpoint, a.uncaptureCheckpoint, a.listCheckpointPaths, a.fingerprintBaseline, a.compactMessagesMidRun)
+	engineCfg.BindCheckpoint = a.bindRunCheckpoint
 	a.configureContextCompression(&engineCfg)
 	engineCfg.TerminalRunner = a.terminalRunner
 	engineCfg.Router = jev.router()
@@ -929,7 +932,11 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 		MaxTurns:     maxTurns,
 	}
 	projectKnowledge := a.projectKnowledgeForRequest(ctx, current, prompt)
-	a.beginCheckpointTurn(sessionID, workDir, prompt)
+	ctx, endCheckpointTurn, err := a.beginCheckpointRun(ctx, sessionID, workDir, prompt)
+	if err != nil {
+		return agent.AgentResult{}, fmt.Errorf("begin checkpoint: %w", err)
+	}
+	defer endCheckpointTurn()
 	result := a.runMainAgentWithHistory(ctx, func() engine.RunResult {
 		promptIndex := len(current.Messages)
 		return a.Engine.RunWithHistory(ctx, engine.RunRequest{

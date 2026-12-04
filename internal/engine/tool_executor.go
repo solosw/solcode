@@ -212,7 +212,14 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 	if err := ctx.Err(); err != nil {
 		return ToolResult{Content: tool.ErrorResult(err.Error()), IsError: true}
 	}
-	captureCheckpointBeforeInvoke(ctx, selected, input, env.UseContext)
+	if env.UseContext != nil && env.UseContext.CheckCheckpoint != nil {
+		if err := env.UseContext.CheckCheckpoint(); err != nil {
+			return ToolResult{Content: tool.ErrorResult(err.Error()), IsError: true}
+		}
+	}
+	if err := captureCheckpointBeforeInvoke(ctx, selected, input, env.UseContext); err != nil {
+		return ToolResult{Content: tool.ErrorResult("checkpoint capture failed before tool execution: " + err.Error()), IsError: true}
+	}
 	beforeFP := captureFingerprintBeforeInvoke(selected, env.UseContext)
 
 	toolCtx, cancel := context.WithCancel(ctx)
@@ -238,7 +245,9 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 	if content == nil {
 		content = tool.ErrorResult("tool returned nil result")
 	}
-	captureFingerprintAfterInvoke(selected, env.UseContext, beforeFP)
+	if err := captureFingerprintAfterInvoke(selected, env.UseContext, beforeFP); err != nil {
+		return ToolResult{Content: tool.ErrorResult("checkpoint capture failed after tool execution: " + err.Error()), IsError: true}
+	}
 	if x.hooks != nil {
 		result, err := x.hooks.Run(ctx, hook.Event{
 			Name:          hook.EventPostToolUse,
@@ -263,12 +272,19 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 	return ToolResult{Content: content, IsError: content.IsError}
 }
 
-func captureCheckpointBeforeInvoke(ctx context.Context, selected tool.Tool, input json.RawMessage, uctx *tool.UseContext) {
+func captureCheckpointBeforeInvoke(ctx context.Context, selected tool.Tool, input json.RawMessage, uctx *tool.UseContext) error {
 	if selected == nil || uctx == nil || uctx.CaptureCheckpoint == nil {
-		return
+		return nil
 	}
 	if !tool.CheckpointableFileTool(selected.Name()) {
-		return
+		return nil
+	}
+	capture := func(path string, content *string) error {
+		if uctx.PrepareCheckpoint != nil {
+			return uctx.PrepareCheckpoint(path, content)
+		}
+		uctx.CaptureCheckpoint(path, content)
+		return nil
 	}
 	for _, path := range tool.PathsForCheckpoint(selected.Name(), input) {
 		abs := tool.ResolvePath(uctx, path)
@@ -278,13 +294,18 @@ func captureCheckpointBeforeInvoke(ctx context.Context, selected tool.Tool, inpu
 		data, err := tool.ReadTextFileContent(ctx, uctx, abs)
 		if err != nil {
 			if os.IsNotExist(err) {
-				uctx.CaptureCheckpoint(abs, nil)
+				if err := capture(abs, nil); err != nil {
+					return err
+				}
 			}
 			continue
 		}
 		text := string(data)
-		uctx.CaptureCheckpoint(abs, &text)
+		if err := capture(abs, &text); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func captureFingerprintBeforeInvoke(selected tool.Tool, uctx *tool.UseContext) map[string]tool.FileFingerprint {
@@ -298,23 +319,28 @@ func captureFingerprintBeforeInvoke(selected tool.Tool, uctx *tool.UseContext) m
 	if uctx.FingerprintBaseline != nil {
 		return uctx.FingerprintBaseline
 	}
-	before, err := tool.SnapshotWorkDir(uctx.WorkDir, tool.FingerprintOptions{}, true)
+	before, err := tool.SnapshotWorkDir(uctx.WorkDir, tool.FingerprintOptions{ExcludeDir: uctx.FingerprintExcludeDir}, true)
 	if err != nil || before == nil {
 		return map[string]tool.FileFingerprint{}
 	}
 	return before
 }
 
-func captureFingerprintAfterInvoke(selected tool.Tool, uctx *tool.UseContext, before map[string]tool.FileFingerprint) {
+func captureFingerprintAfterInvoke(selected tool.Tool, uctx *tool.UseContext, before map[string]tool.FileFingerprint) error {
 	if selected == nil || uctx == nil || uctx.CaptureCheckpoint == nil || before == nil {
-		return
+		return nil
 	}
 	if !tool.FingerprintCheckpointTool(selected.Name()) {
-		return
+		return nil
 	}
-	after, err := tool.SnapshotWorkDir(uctx.WorkDir, tool.FingerprintOptions{}, false)
+	after, err := tool.SnapshotWorkDir(uctx.WorkDir, tool.FingerprintOptions{ExcludeDir: uctx.FingerprintExcludeDir}, false)
 	if err != nil {
-		after = map[string]tool.FileFingerprint{}
+		return err
+	}
+	if uctx.CheckCheckpoint != nil {
+		if err := uctx.CheckCheckpoint(); err != nil {
+			return err
+		}
 	}
 	changed := map[string]bool{}
 	for _, change := range tool.DiffFingerprints(before, after) {
@@ -322,13 +348,19 @@ func captureFingerprintAfterInvoke(selected tool.Tool, uctx *tool.UseContext, be
 		if strings.TrimSpace(abs) == "" {
 			continue
 		}
-		uctx.CaptureCheckpoint(abs, change.Content)
+		if uctx.FingerprintBaseline != nil && uctx.CaptureBaselineCheckpoint != nil {
+			if err := uctx.CaptureBaselineCheckpoint(abs, before[change.Path].Exists); err != nil {
+				return err
+			}
+		} else {
+			uctx.CaptureCheckpoint(abs, change.Content)
+		}
 		changed[change.Path] = true
 	}
 	// With a turn-start baseline, drop sticky captures that now match baseline
 	// again (create-then-delete temps, or mutate-then-restore).
 	if uctx.FingerprintBaseline == nil || uctx.UncaptureCheckpoint == nil || uctx.ListCheckpointPaths == nil {
-		return
+		return nil
 	}
 	for _, path := range uctx.ListCheckpointPaths() {
 		if changed[path] {
@@ -342,6 +374,7 @@ func captureFingerprintAfterInvoke(selected tool.Tool, uctx *tool.UseContext, be
 			uctx.UncaptureCheckpoint(abs)
 		}
 	}
+	return nil
 }
 
 func fingerprintsMatch(before, after tool.FileFingerprint) bool {

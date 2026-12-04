@@ -173,6 +173,104 @@ func TestACPSubagentReplayCapabilityAndReadErrors(t *testing.T) {
 	}
 }
 
+type selectiveReplayStore struct {
+	*agentsession.FileStore
+	loaded []agent.AgentID
+}
+
+func (s *selectiveReplayStore) List(context.Context) ([]*agent.Record, error) {
+	return nil, errors.New("full record listing must not be used by replay")
+}
+
+func (s *selectiveReplayStore) Load(context.Context, agent.AgentID) (*agent.Record, error) {
+	return nil, errors.New("full record loading must not be used by replay")
+}
+
+func (s *selectiveReplayStore) LoadReplayRecord(ctx context.Context, id agent.AgentID) (*agent.Record, error) {
+	s.loaded = append(s.loaded, id)
+	return s.FileStore.LoadReplayRecord(ctx, id)
+}
+
+func TestACPSubagentReplayLoadsOnlyVisibleHistory(t *testing.T) {
+	store := &selectiveReplayStore{FileStore: agentsession.NewFileStore(t.TempDir())}
+	s, root, output := newSubagentRecorder()
+	root.workDir = t.TempDir()
+	root.application = &app.App{Coordinator: agent.NewCoordinator(nil, store)}
+	for _, cfg := range []agent.AgentConfig{
+		{ID: "child", ParentSessionID: root.id, Description: "Visible", WorkDir: root.workDir},
+		{ID: "nested", ParentID: "child", ParentSessionID: "child", Description: "Nested", WorkDir: root.workDir},
+		{ID: "foreign", ParentSessionID: "another-root", WorkDir: root.workDir},
+		{ID: "other-project", ParentSessionID: root.id, WorkDir: t.TempDir()},
+	} {
+		r := &agent.Record{Config: cfg, Status: agent.AgentStatus{ID: cfg.ID, RunID: string(cfg.ID) + "-run", State: agent.AgentIdle}, Messages: []sdk.MessageParam{sdk.NewAssistantMessage(sdk.NewTextBlock("history-" + string(cfg.ID)))}}
+		// No run/event records exercises legacy attribution through config/status.
+		if err := store.Save(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.replayPersistedSubagents(t.Context(), root); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(store.loaded) != "[child nested]" {
+		t.Fatalf("loaded transcripts: %v", store.loaded)
+	}
+	wire := output.String()
+	if !strings.Contains(wire, "history-child") || !strings.Contains(wire, "history-nested") || strings.Contains(wire, "history-foreign") || strings.Contains(wire, "history-other-project") {
+		t.Fatalf("wrong replay: %s", wire)
+	}
+}
+
+func TestACPSubagentReplayLimitsHistoryToTen(t *testing.T) {
+	store := &selectiveReplayStore{FileStore: agentsession.NewFileStore(t.TempDir())}
+	s, root, output := newSubagentRecorder()
+	root.workDir = t.TempDir()
+	root.application = &app.App{Coordinator: agent.NewCoordinator(nil, store)}
+	now := time.Now()
+	for i := 0; i < 13; i++ {
+		id := agent.AgentID(fmt.Sprintf("child-%02d", i))
+		cfg := agent.AgentConfig{ID: id, ParentSessionID: root.id, WorkDir: root.workDir}
+		if i == 9 {
+			cfg.ParentID, cfg.ParentSessionID = "child-00", "child-00"
+		}
+		if i == 12 {
+			// A newer unrelated record must not consume a replay slot.
+			cfg.ParentSessionID = "another-root"
+		}
+		updated := now.Add(-time.Duration(i) * time.Minute)
+		if i == 12 {
+			updated = now.Add(time.Minute)
+		}
+		r := &agent.Record{Config: cfg, Status: agent.AgentStatus{ID: id, RunID: string(id) + "-run", State: agent.AgentIdle}, UpdatedAt: updated, Messages: []sdk.MessageParam{sdk.NewAssistantMessage(sdk.NewTextBlock("history-" + string(id)))}}
+		if err := store.Save(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.replayPersistedSubagents(t.Context(), root); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.loaded) != 10 || len(root.subagents) != 10 {
+		t.Fatalf("loaded=%v restored=%d", store.loaded, len(root.subagents))
+	}
+	for i, id := range store.loaded {
+		if want := agent.AgentID(fmt.Sprintf("child-%02d", i)); id != want {
+			t.Fatalf("slot %d = %s, want %s", i, id, want)
+		}
+	}
+	wire := output.String()
+	if !strings.Contains(wire, "history-child-09") || strings.Contains(wire, "history-child-10") || strings.Contains(wire, "history-child-11") || strings.Contains(wire, "history-child-12") {
+		t.Fatal("replay included excluded histories or omitted nested child")
+	}
+	if err := s.replayPersistedSubagents(t.Context(), root); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.loaded) != 10 || output.String() != wire {
+		t.Fatal("repeat replay loaded or emitted additional history")
+	}
+	if saved, err := store.FileStore.Load(t.Context(), "child-10"); err != nil || len(saved.Messages) != 1 {
+		t.Fatalf("excluded history was not retained: %v", err)
+	}
+}
+
 func TestSubagentReplayMessagesRespectRunOwnership(t *testing.T) {
 	record := &agent.Record{Status: agent.AgentStatus{RunID: "ours-2"}, Messages: []sdk.MessageParam{
 		sdk.NewUserMessage(sdk.NewTextBlock("ours-1")), sdk.NewAssistantMessage(sdk.NewTextBlock("foreign")), sdk.NewUserMessage(sdk.NewTextBlock("ours-2")),

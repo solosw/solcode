@@ -1,8 +1,10 @@
 package tool
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +32,16 @@ func FingerprintCheckpointTool(name string) bool {
 type FingerprintOptions struct {
 	MaxFiles int
 	MaxBytes int64
+	// ExcludeDir is the actual checkpoint store directory, when inside workDir.
+	ExcludeDir string
+	// ContentSink saves before-snapshot bytes instead of retaining Content.
+	// It must synchronously consume content to EOF without retaining the reader.
+	ContentSink func(path string, content io.Reader) error
+	// Unavailable reports paths whose turn-start content could not be scanned.
+	// A directory means its descendants are unknown; "." means the walk was capped.
+	Unavailable func(path string)
+	// Ignored reports intentionally excluded paths; explicit edits capture them separately.
+	Ignored func(path string)
 }
 
 func (o FingerprintOptions) withDefaults() FingerprintOptions {
@@ -72,47 +84,108 @@ func SnapshotWorkDir(workDir string, opts FingerprintOptions, keepContent bool) 
 	}
 	opts = opts.withDefaults()
 	out := make(map[string]FileFingerprint)
+	var body bytes.Buffer
+	var chunk [32 * 1024]byte
+	hasher := sha256.New()
 	count := 0
+	report := func(path string, notify func(string)) {
+		if notify != nil {
+			rel, err := filepath.Rel(workDir, path)
+			if err != nil {
+				rel = "."
+			}
+			notify(filepath.ToSlash(rel))
+		}
+	}
+	unavailable := func(path string) { report(path, opts.Unavailable) }
+	ignored := func(path string) { report(path, opts.Ignored) }
 	err := filepath.Walk(workDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			unavailable(path)
 			return nil
 		}
 		if info == nil {
+			unavailable(path)
 			return nil
 		}
 		if info.IsDir() {
-			if path != workDir && shouldSkipFingerprintDir(path) {
+			if path != workDir && (shouldSkipFingerprintDir(path) || opts.ExcludeDir != "" && filepath.Clean(path) == filepath.Clean(opts.ExcludeDir)) {
+				ignored(path)
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if count >= opts.MaxFiles {
+			unavailable(workDir)
 			return filepath.SkipAll
 		}
 		if SkipHiddenPath(path) || shouldSkipFingerprintFile(path, info.Size(), opts.MaxBytes) {
+			ignored(path)
 			return nil
 		}
 		rel, err := filepath.Rel(workDir, path)
 		if err != nil {
+			unavailable(workDir)
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
 		if rel == "." || rel == "" || strings.HasPrefix(rel, "../") {
 			return nil
 		}
-		body, err := os.ReadFile(path)
+		file, err := os.Open(path)
 		if err != nil {
+			unavailable(path)
 			return nil
 		}
-		if looksBinary(body) {
+		defer file.Close()
+		n, err := io.ReadFull(file, chunk[:8000])
+		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+			unavailable(path)
 			return nil
 		}
+		if looksBinary(chunk[:n]) {
+			ignored(path)
+			return nil
+		}
+		hasher.Reset()
+		if keepContent && opts.ContentSink != nil {
+			source := fingerprintReader{Reader: io.MultiReader(bytes.NewReader(chunk[:n]), file)}
+			sinkErr := opts.ContentSink(rel, io.TeeReader(&source, hasher))
+			if source.err != nil {
+				unavailable(path)
+				return nil
+			}
+			if sinkErr != nil {
+				return sinkErr
+			}
+		} else {
+			_, _ = hasher.Write(chunk[:n])
+			if keepContent {
+				body.Reset()
+				_, _ = body.Write(chunk[:n])
+			}
+			for {
+				n, err = file.Read(chunk[:])
+				_, _ = hasher.Write(chunk[:n])
+				if keepContent {
+					_, _ = body.Write(chunk[:n])
+				}
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					unavailable(path)
+					return nil
+				}
+			}
+		}
+		var sum [sha256.Size]byte
 		fp := FileFingerprint{
-			Hash:   HashBytes(body),
+			Hash:   hex.EncodeToString(hasher.Sum(sum[:0])),
 			Exists: true,
 		}
-		if keepContent {
-			text := string(body)
+		if keepContent && opts.ContentSink == nil {
+			text := body.String()
 			fp.Content = &text
 		}
 		out[rel] = fp
@@ -120,9 +193,23 @@ func SnapshotWorkDir(workDir string, opts FingerprintOptions, keepContent bool) 
 		return nil
 	})
 	if err != nil && err != filepath.SkipAll {
-		return out, err
+		return nil, err
 	}
 	return out, nil
+}
+
+// fingerprintReader distinguishes source read failures from sink write failures.
+type fingerprintReader struct {
+	io.Reader
+	err error
+}
+
+func (r *fingerprintReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
 }
 
 // DiffFingerprints returns Capture payloads for paths whose hash/existence changed.
@@ -153,6 +240,27 @@ func DiffFingerprints(before, after map[string]FileFingerprint) []FingerprintCha
 		out = append(out, FingerprintChange{Path: path, Content: nil})
 	}
 	return out
+}
+
+// FingerprintPathIgnored classifies path-only exclusions without requiring the file
+// to exist. Size, content and read failures remain the snapshot's responsibility.
+func FingerprintPathIgnored(workDir, path, excludeDir string) bool {
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(workDir, path)
+	}
+	path = filepath.Clean(path)
+	if SkipHiddenPath(path) || shouldSkipFingerprintFile(path, 0, DefaultFingerprintMaxBytes) {
+		return true
+	}
+	for dir := filepath.Dir(path); dir != filepath.Clean(workDir); dir = filepath.Dir(dir) {
+		if shouldSkipFingerprintDir(dir) || excludeDir != "" && dir == filepath.Clean(excludeDir) {
+			return true
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			break
+		}
+	}
+	return false
 }
 
 func shouldSkipFingerprintDir(path string) bool {

@@ -70,6 +70,57 @@ func TestParentRequestSurvivesRestartAndRestoresOnlyKnownAnswer(t *testing.T) {
 	}
 }
 
+func TestDurableMailboxFiltersScopeRunAndRepeatedDelivery(t *testing.T) {
+	store := agentsession.NewFileStore(t.TempDir())
+	cfg := config()
+	cfg.RunID = "current"
+	now := time.Now()
+	for _, kind := range []string{"pending", "foreign-parent", "foreign-session", "foreign-project", "archived", "idle", "failed", "cancelled"} {
+		child := cfg
+		child.ID = agent.AgentID(kind)
+		status := agent.AgentStatus{ID: child.ID, RunID: cfg.RunID, ParentID: cfg.ParentID, ParentSessionID: cfg.ParentSessionID, WorkDir: cfg.WorkDir, State: agent.AgentWaitingParent}
+		switch kind {
+		case "foreign-parent":
+			status.ParentID = "other-parent"
+		case "foreign-session":
+			status.ParentSessionID = "other-session"
+		case "foreign-project":
+			status.WorkDir = "/other-project"
+		case "idle":
+			status.State = agent.AgentIdle
+		case "failed":
+			status.State = agent.AgentFailed
+		case "cancelled":
+			status.State = agent.AgentCancelled
+		}
+		record := &agent.Record{Config: child, Status: status, Archived: kind == "archived", ParentRequests: []agent.ParentRequest{
+			{ID: "z", AgentID: child.ID, RunID: cfg.RunID, CreatedAt: now},
+			{ID: "a", AgentID: child.ID, RunID: cfg.RunID, CreatedAt: now},
+			{ID: "earlier", AgentID: child.ID, RunID: cfg.RunID, CreatedAt: now.Add(-time.Second)},
+			{ID: "old", AgentID: child.ID, RunID: "old-run"},
+			{ID: "answered", AgentID: child.ID, RunID: cfg.RunID, AnsweredAt: &now},
+			{ID: "cancelled", AgentID: child.ID, RunID: cfg.RunID, CancelledAt: &now},
+		}}
+		if err := store.Save(t.Context(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	coordinator := agent.NewCoordinator(&historyRunner{}, store)
+	defer coordinator.Close()
+	requests, err := coordinator.DrainParentQuestions(t.Context(), scope(cfg))
+	if err != nil || len(requests) != 3 {
+		t.Fatalf("requests=%+v err=%v", requests, err)
+	}
+	for i, id := range []string{"earlier", "a", "z"} {
+		if requests[i].ID != id || requests[i].AgentID != "pending" {
+			t.Fatalf("unexpected question or order: %+v", requests)
+		}
+	}
+	if repeated, err := coordinator.DrainParentQuestions(t.Context(), scope(cfg)); err != nil || len(repeated) != 0 {
+		t.Fatalf("repeat=%+v err=%v", repeated, err)
+	}
+}
+
 func TestRecoveryAnswerDoesNotAuthorizeUncertainSiblingTool(t *testing.T) {
 	store := agentsession.NewFileStore(t.TempDir())
 	cfg := config()

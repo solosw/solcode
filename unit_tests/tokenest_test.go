@@ -1,6 +1,7 @@
 package unit_tests
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/solosw/solcode/internal/session"
 	"github.com/solosw/solcode/internal/tokenest"
 	"github.com/solosw/solcode/internal/tool"
+	"github.com/tiktoken-go/tokenizer"
 )
 
 func TestTokenEstimatorTextAndMessages(t *testing.T) {
@@ -66,6 +68,38 @@ func TestTokenEstimatorUsesBPECodec(t *testing.T) {
 	// BPE almost always diverges; if it does not, still require positive counts above.
 	if repN == mixedN {
 		t.Logf("BPE counts matched for equal-length inputs (rep=%d mixed=%d); codec=%s", repN, mixedN, name)
+	}
+}
+
+func TestTokenEstimatorRepeatedCountsRemainExact(t *testing.T) {
+	codec, err := tokenizer.Get(tokenizer.Cl100kBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 300 {
+		text := fmt.Sprintf("%d: %s", i, strings.Repeat("请检查内存分配及 context budget. ", 8))
+		want, err := codec.Count(strings.TrimSpace(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			for range 3 {
+				if got := tokenest.Text(text); got != want {
+					t.Fatalf("count=%d want=%d", got, want)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTokenEstimatorRepeatedText(b *testing.B) {
+	text := strings.Repeat("请检查内存分配及 context budget. ", 100)
+	tokenest.Text(text)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		tokenest.Text(text)
 	}
 }
 

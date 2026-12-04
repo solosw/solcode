@@ -60,13 +60,35 @@ func (c *Coordinator) ParentActivity(scope Scope) (<-chan struct{}, bool, bool) 
 // ParentQuestions also reads saved requests after restart. Project-wide history
 // access does not grant another parent session the right to receive or answer RPCs.
 func (c *Coordinator) ParentQuestions(ctx context.Context, scope Scope) ([]ParentRequest, error) {
-	records, err := c.Records(ctx, scope)
+	var records []*Record
+	var err error
+	lightweight := false
+	if store, ok := c.store.(interface {
+		ListParentMailboxes(context.Context) ([]*Record, error)
+	}); ok {
+		records, err = store.ListParentMailboxes(ctx)
+		lightweight = true
+	} else {
+		records, err = c.Records(ctx, scope)
+	}
 	if err != nil {
 		return nil, err
 	}
+	if lightweight {
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+	}
 	var out []ParentRequest
 	for _, record := range records {
-		if !ownsParent(record.Status, scope) || record.Archived || record.Status.State == AgentCancelled || record.Status.State == AgentIdle || record.Status.State == AgentFailed {
+		if !ownsParent(record.Status, scope) {
+			continue
+		}
+		if lightweight {
+			if err := c.refreshState(ctx, record); err != nil {
+				return nil, err
+			}
+		}
+		if record.Archived || record.Status.State == AgentCancelled || record.Status.State == AgentIdle || record.Status.State == AgentFailed {
 			continue
 		}
 		for _, r := range record.ParentRequests {

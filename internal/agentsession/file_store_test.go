@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -44,6 +46,151 @@ func wait(t *testing.T, c *agent.Coordinator, id agent.AgentID) agent.AgentResul
 		t.Fatalf("wait: %+v %v", r, err)
 	}
 	return r
+}
+
+func TestListParentMailboxesSkipsTranscriptsAndResetsBetweenFiles(t *testing.T) {
+	dir := t.TempDir()
+	store := agentsession.NewFileStore(dir)
+	for i, id := range []agent.AgentID{"mailbox-a", "mailbox-b"} {
+		cfg := config()
+		cfg.ID = id
+		status := agent.AgentStatus{ID: id, RunID: "run", ParentID: cfg.ParentID, ParentSessionID: cfg.ParentSessionID, WorkDir: cfg.WorkDir, State: agent.AgentWaitingParent}
+		record := &agent.Record{Config: cfg, Status: status, Messages: []sdk.MessageParam{sdk.NewUserMessage(sdk.NewTextBlock(strings.Repeat("history ", 32768)))}, Archived: i == 0}
+		if i == 0 {
+			record.ParentRequests = []agent.ParentRequest{{ID: "request", AgentID: id, RunID: "run", Question: "which interface?"}}
+		}
+		if err := store.Save(t.Context(), record); err != nil {
+			t.Fatal(err)
+		}
+		// Legacy records also embed their transcript inside subagent metadata.
+		metadata, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(map[string]any{"subagent": json.RawMessage(metadata), "messages": record.Messages, "compression": map[string]any{"archive": record.Messages}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "subagents", string(id)+".json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records, err := store.ListParentMailboxes(t.Context())
+	if err != nil || len(records) != 2 {
+		t.Fatalf("mailboxes=%d err=%v", len(records), err)
+	}
+	for i, record := range records {
+		if len(record.Messages) != 0 || record.Compression != nil || len(record.Runs) != 0 {
+			t.Fatal("mailbox loaded transcript or run history")
+		}
+		if record.Status.RunID != "run" || record.Status.ParentSessionID != "session-one" || record.Archived != (i == 0) {
+			t.Fatalf("mailbox metadata lost or carried between files: %+v", record)
+		}
+	}
+	if len(records[0].ParentRequests) != 1 || records[0].ParentRequests[0].Question != "which interface?" || len(records[1].ParentRequests) != 0 {
+		t.Fatal("requests lost or carried between files")
+	}
+}
+
+func BenchmarkListParentMailboxesIncreasingFileSizes(b *testing.B) {
+	dir := b.TempDir()
+	store := agentsession.NewFileStore(dir)
+	if err := os.MkdirAll(filepath.Join(dir, "subagents"), 0o700); err != nil {
+		b.Fatal(err)
+	}
+	for i := range 16 {
+		cfg := config()
+		cfg.ID = agent.AgentID(fmt.Sprintf("mailbox-%02d", i))
+		data, err := json.Marshal(map[string]any{
+			"subagent": &agent.Record{Config: cfg, Status: agent.AgentStatus{ID: cfg.ID}},
+			"padding":  strings.Repeat("x", (1<<20)+i),
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "subagents", string(cfg.ID)+".json"), data, 0o600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		records, err := store.ListParentMailboxes(b.Context())
+		if err != nil || len(records) != 16 {
+			b.Fatalf("mailboxes=%d err=%v", len(records), err)
+		}
+	}
+}
+
+func TestListParentMailboxesRejectsInvalidMetadata(t *testing.T) {
+	for _, data := range []string{
+		`{"subagent":`,
+		`{"subagent":{"Config":{"ID":"different"},"Status":{"agent_id":"mailbox"}}}`,
+		`{"subagent":{"Config":{"ID":"mailbox"},"Status":{"agent_id":"different"}}}`,
+		`{"subagent":null}`,
+	} {
+		t.Run(data, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "subagents")
+			if err := os.MkdirAll(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, "mailbox.json"), []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := agentsession.NewFileStore(dir).ListParentMailboxes(t.Context()); err == nil {
+				t.Fatal("invalid metadata accepted")
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := agentsession.NewFileStore(t.TempDir()).ListParentMailboxes(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled scan: %v", err)
+	}
+}
+
+func TestListParentMailboxesMatchesNarrowUnmarshal(t *testing.T) {
+	dir := t.TempDir()
+	store := agentsession.NewFileStore(dir)
+	folder := filepath.Join(dir, "subagents")
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tail := range []string{
+		"",
+		",\"subagent\":null",
+		",\"Subagent\":{\"Config\":null,\"Status\":{\"parent_session_id\":\"other\"},\"parent_requests\":null,\"archived\":null}",
+		",\"subagent\":{\"config\":{\"ID\":\"mailbox\"},\"archived\":false,\"parent_requests\":[]}",
+	} {
+		cfg := config()
+		cfg.ID = "mailbox"
+		record := agent.Record{Config: cfg, Status: agent.AgentStatus{ID: cfg.ID, RunID: "run", ParentID: cfg.ParentID, ParentSessionID: cfg.ParentSessionID, WorkDir: cfg.WorkDir}, Archived: true, ParentRequests: []agent.ParentRequest{{ID: "req", AgentID: cfg.ID, RunID: "run", Question: "question"}}, Messages: []sdk.MessageParam{sdk.NewUserMessage(sdk.NewTextBlock(strings.Repeat("legacy text ", 65536)))}}
+		meta, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := []byte("{\"messages\":[\"" + strings.Repeat("transcript", 65536) + "\"],\"subagent\":" + string(meta) + tail + "}")
+		var want struct {
+			Subagent struct {
+				Config         struct{ ID agent.AgentID }
+				Status         agent.AgentStatus
+				ParentRequests []agent.ParentRequest `json:"parent_requests"`
+				Archived       bool
+			} `json:"subagent"`
+		}
+		if err := json.Unmarshal(data, &want); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, "mailbox.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.ListParentMailboxes(t.Context())
+		expected := &agent.Record{Status: want.Subagent.Status, ParentRequests: want.Subagent.ParentRequests, Archived: want.Subagent.Archived}
+		if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], expected) {
+			t.Fatalf("tail %q: got %+v, %v; want %+v", tail, got, err, expected)
+		}
+	}
 }
 
 func TestHistorySurvivesCoordinatorAndStoreRestart(t *testing.T) {

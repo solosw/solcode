@@ -6,6 +6,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -61,6 +64,24 @@ func main() {
 	flag.BoolVar(&acpMode, "acp", false, "Run as an Agent Client Protocol server on stdio")
 	flag.BoolVar(&nativeWorker, "native-worker", false, "Internal: run one isolated llama.cpp generate/embed then exit")
 	flag.Parse()
+
+	if addr := os.Getenv("SOLCODE_PPROF_ADDR"); addr != "" {
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pprof listener: %v\n", err)
+			os.Exit(1)
+		}
+		if !listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
+			_ = listener.Close()
+			fmt.Fprintln(os.Stderr, "SOLCODE_PPROF_ADDR must bind to loopback")
+			os.Exit(2)
+		}
+		go func() {
+			if err := http.Serve(listener, nil); err != nil {
+				fmt.Fprintf(os.Stderr, "pprof server: %v\n", err)
+			}
+		}()
+	}
 
 	if showVersion {
 		fmt.Println(version)

@@ -1,8 +1,10 @@
 package checkpoint
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,7 +15,7 @@ import (
 )
 
 // IsUnimportantPath, when set, skips Capture for paths that should not be
- // retained in checkpoints (session bookkeeping, locks, caches). Optional.
+// retained in checkpoints (session bookkeeping, locks, caches). Optional.
 var IsUnimportantPath func(relSlashPath string) bool
 
 // Store persists per-session file snapshots beside the session JSON.
@@ -22,10 +24,11 @@ type Store struct {
 	workDir     string
 	retainTurns int
 
-	mu         sync.Mutex
-	activeTurn int
-	hasActive  bool
-	captured   map[string]bool
+	mu          sync.Mutex
+	activeTurn  int
+	hasActive   bool
+	captured    map[string]bool
+	baselineBuf []byte
 }
 
 type turnMeta struct {
@@ -102,6 +105,9 @@ func (s *Store) BeginTurn(prompt string) (int, error) {
 	if err := s.writeTurnMetaLocked(meta); err != nil {
 		return 0, err
 	}
+	if s.hasActive {
+		_ = os.RemoveAll(filepath.Join(s.turnDir(s.activeTurn), "baseline"))
+	}
 	s.activeTurn = next
 	s.hasActive = true
 	s.captured = map[string]bool{}
@@ -135,7 +141,7 @@ func (s *Store) Capture(relOrAbsPath string, content *string) error {
 	if err != nil {
 		return err
 	}
-	idx := len(meta.Files)
+	idx := nextFileIndex(meta)
 	if err := s.writeFilePayloadLocked(s.activeTurn, idx, content); err != nil {
 		return err
 	}
@@ -149,6 +155,114 @@ func (s *Store) Capture(relOrAbsPath string, content *string) error {
 	}
 	s.captured[key] = true
 	return nil
+}
+
+// SaveBaseline saves the original bytes while the turn-start fingerprint is read.
+// It consumes content synchronously with a buffer shared by the store.
+func (s *Store) SaveBaseline(turn int, path string, content io.Reader) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasActive || s.activeTurn != turn {
+		return fmt.Errorf("checkpoint turn %d is not active", turn)
+	}
+	rel, err := s.relPathLocked(path)
+	if err != nil {
+		return err
+	}
+	dest := s.baselinePath(turn, rel)
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if s.baselineBuf == nil {
+		s.baselineBuf = make([]byte, 32<<10)
+	}
+	// Hide File.ReadFrom so io.CopyBuffer uses the store's reusable buffer.
+	_, copyErr := io.CopyBuffer(struct{ io.Writer }{file}, content, s.baselineBuf)
+	closeErr := file.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(dest)
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	}
+	return nil
+}
+
+// CaptureBaseline promotes only changed paths into the ordinary checkpoint.
+func (s *Store) CaptureBaseline(turn int, path string, existed bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasActive || s.activeTurn != turn {
+		return fmt.Errorf("checkpoint turn %d is not active", turn)
+	}
+	rel, err := s.relPathLocked(path)
+	if err != nil {
+		return err
+	}
+	if s.captured[rel] || IsUnimportantPath != nil && IsUnimportantPath(rel) {
+		return nil
+	}
+	meta, err := s.readTurnMetaLocked(turn)
+	if err != nil {
+		return err
+	}
+	idx := nextFileIndex(meta)
+	if existed {
+		source, err := os.Open(s.baselinePath(turn, rel))
+		if err != nil {
+			return err
+		}
+		defer source.Close()
+		dest, err := os.Create(filepath.Join(s.turnDir(turn), "files", fmt.Sprintf("%d.before", idx)))
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(dest, source)
+		closeErr := dest.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	} else if err := s.writeFilePayloadLocked(turn, idx, nil); err != nil {
+		return err
+	}
+	meta.Files = append(meta.Files, fileMeta{Path: rel, Existed: existed, Index: idx})
+	if err := s.writeTurnMetaLocked(meta); err != nil {
+		return err
+	}
+	s.captured[rel] = true
+	return nil
+}
+
+// EndTurn releases temporary baseline payloads; captured undo files remain.
+func (s *Store) EndTurn(turn int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hasActive && s.activeTurn == turn {
+		s.hasActive = false
+	}
+	return os.RemoveAll(filepath.Join(s.turnDir(turn), "baseline"))
+}
+
+func (s *Store) baselinePath(turn int, rel string) string {
+	return filepath.Join(s.turnDir(turn), "baseline", fmt.Sprintf("%x.before", sha256.Sum256([]byte(rel))))
+}
+
+func nextFileIndex(meta turnMeta) int {
+	index := 0
+	for _, f := range meta.Files {
+		if f.Index >= index {
+			index = f.Index + 1
+		}
+	}
+	return index
 }
 
 // Uncapture drops a path from the active turn. Used when a fingerprint net-diff

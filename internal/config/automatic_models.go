@@ -91,6 +91,7 @@ func (cfg *Config) resetAutomaticServices() {
 		cfg.Image = state.manual(cfg.Image)
 	}
 	cfg.Memory.Embedding = cfg.Memory.Embedding.manual()
+	cfg.Jev = cfg.Jev.manual()
 	if state := cfg.Memory.Organizer.automatic; state != nil {
 		cfg.Memory.Organizer.automatic = nil
 		cfg.Memory.Organizer = state.manual(cfg.Memory.Organizer)
@@ -177,6 +178,7 @@ func (cfg *Config) automaticCandidates() []automaticCandidate {
 
 func (cfg *Config) normalizeAutomaticServices() {
 	candidates := cfg.automaticCandidates()
+	cfg.normalizeAutomaticJev(candidates)
 	imageOriginal, embOriginal, orgOriginal := cfg.Image, cfg.Memory.Embedding, cfg.Memory.Organizer
 	imageAuto := cfg.Image.Model == "" && cfg.Image.BaseURL == "" && cfg.Image.BaseURLEnv == "" && cfg.Image.APIKey == "" && cfg.Image.APIKeyEnv == "" && cfg.Image.EditModel == ""
 	embAuto := automaticEmbedding(embOriginal)

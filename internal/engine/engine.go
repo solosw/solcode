@@ -112,7 +112,10 @@ type Config struct {
 	BackgroundYieldAfter   time.Duration
 	RecordFileChange       func(ctx context.Context, uctx *tool.UseContext, change tool.FileChange)
 	// CaptureCheckpoint records turn-start file content for code-only rewind.
-	CaptureCheckpoint func(path string, content *string)
+	CaptureCheckpoint         func(path string, content *string)
+	CaptureBaselineCheckpoint func(path string, existed bool) error
+	// BindCheckpoint binds all callbacks and the fingerprint to one store/turn.
+	BindCheckpoint func(context.Context, *tool.UseContext)
 	// UncaptureCheckpoint removes a path from the active turn when a later
 	// fingerprint net-diff against the turn baseline shows no remaining change.
 	UncaptureCheckpoint func(path string)
@@ -994,12 +997,8 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			}
 			toolEnv := ToolEnv{
 				UseContext: &tool.UseContext{
-					SessionID: nonEmpty(runReq.SessionID, string(cfg.ID)),
-					ParentContext: func() agent.Snapshot {
-						snapshot := e.forkSource(use.Name, messages, workingSet)
-						snapshot.Compression = compression.Fork(snapshot.Messages)
-						return snapshot
-					}(),
+					SessionID:         nonEmpty(runReq.SessionID, string(cfg.ID)),
+					ParentContext:     e.forkSource(use.Name, messages, workingSet, compression),
 					MessageID:         use.ID,
 					RunID:             cfg.RunID,
 					WorkDir:           cfg.WorkDir,
@@ -1029,9 +1028,10 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 							}, change)
 						}
 					},
-					CaptureCheckpoint:   e.config.CaptureCheckpoint,
-					UncaptureCheckpoint: e.config.UncaptureCheckpoint,
-					ListCheckpointPaths: e.config.ListCheckpointPaths,
+					CaptureCheckpoint:         e.config.CaptureCheckpoint,
+					CaptureBaselineCheckpoint: e.config.CaptureBaselineCheckpoint,
+					UncaptureCheckpoint:       e.config.UncaptureCheckpoint,
+					ListCheckpointPaths:       e.config.ListCheckpointPaths,
 					FingerprintBaseline: func() map[string]tool.FileFingerprint {
 						if e.config.FingerprintBaseline == nil {
 							return nil
@@ -1047,6 +1047,9 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 						e.config.OnTodosUpdated(todoCtx, nonEmpty(runReq.SessionID, string(cfg.ID)), cfg.WorkDir, todos)
 					},
 				},
+			}
+			if e.config.BindCheckpoint != nil {
+				e.config.BindCheckpoint(ctx, toolEnv.UseContext)
 			}
 			if isMain && e.config.SolAPI != nil {
 				toolEnv.UseContext.SolAPI = func(ctx context.Context, req tool.SolAPIRequest) (any, error) {
