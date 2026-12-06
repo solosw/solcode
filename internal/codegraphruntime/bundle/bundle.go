@@ -9,11 +9,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 //go:embed release.json assets/* notices/*
@@ -41,9 +43,16 @@ type payload struct {
 }
 
 // Build-time provenance and payload are embedded together, not downloaded at runtime.
-func validatePayload(lock release, target payload, raw []byte) error {
+func validatePayloadMetadata(lock release, target payload) error {
 	if target.SourceCommit != lock.Commit || target.PatchSHA256 != lock.Patch.SHA256 || lock.Patch.Revision == "" {
 		return fmt.Errorf("CodeGraph embedded source/patch mismatch; rebuild the patched runtime")
+	}
+	return nil
+}
+
+func validatePayload(lock release, target payload, raw []byte) error {
+	if err := validatePayloadMetadata(lock, target); err != nil {
+		return err
 	}
 	sum := sha256.Sum256(raw)
 	if hex.EncodeToString(sum[:]) != target.SHA256 {
@@ -67,6 +76,30 @@ func layout(dir string) (Runtime, error) {
 	return r, nil
 }
 
+// pruneRuntimeSiblings removes abandoned extraction directories without
+// touching installed runtimes that another process may still use.
+func pruneRuntimeSiblings(dir string) {
+	platformDir := filepath.Dir(dir)
+	entries, err := os.ReadDir(platformDir)
+	if err != nil {
+		return
+	}
+	keep := filepath.Base(dir)
+	for _, entry := range entries {
+		if entry.Name() == keep {
+			continue
+		}
+		path := filepath.Join(platformDir, entry.Name())
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), ".extract-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && time.Since(info.ModTime()) > 24*time.Hour {
+			_ = os.RemoveAll(path)
+		}
+	}
+}
+
 func Resolve(ctx context.Context, override, cache string) (Runtime, error) {
 	if err := ctx.Err(); err != nil {
 		return Runtime{}, err
@@ -77,10 +110,6 @@ func Resolve(ctx context.Context, override, cache string) (Runtime, error) {
 			return Runtime{}, err
 		}
 		return layout(dir)
-	}
-	raw, err := files.ReadFile("assets/runtime.archive")
-	if err != nil {
-		return Runtime{}, fmt.Errorf("CodeGraph native runtime not embedded; build with scripts/build-codegraph.sh or configure codegraph.runtime_dir; use Grep/LSP in the meantime")
 	}
 	var target payload
 	meta, err := files.ReadFile("assets/target.json")
@@ -96,7 +125,7 @@ func Resolve(ctx context.Context, override, cache string) (Runtime, error) {
 	if !ok {
 		return Runtime{}, fmt.Errorf("unsupported CodeGraph platform %s", target.Target)
 	}
-	if err := validatePayload(lock, target, raw); err != nil {
+	if err := validatePayloadMetadata(lock, target); err != nil {
 		return Runtime{}, err
 	}
 	notices, err := files.ReadFile("notices/THIRD_PARTY_NOTICES.txt")
@@ -112,6 +141,7 @@ func Resolve(ctx context.Context, override, cache string) (Runtime, error) {
 	defer installMu.Unlock()
 	if marker, err := os.ReadFile(filepath.Join(dir, ".complete")); err == nil && string(marker) == asset.SHA256 {
 		if r, err := layout(dir); err == nil {
+			pruneRuntimeSiblings(dir)
 			return r, nil
 		}
 	}
@@ -121,13 +151,27 @@ func Resolve(ctx context.Context, override, cache string) (Runtime, error) {
 	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
 		return Runtime{}, err
 	}
+	archive, err := files.Open("assets/runtime.archive")
+	if err != nil {
+		return Runtime{}, fmt.Errorf("CodeGraph native runtime not embedded; build with scripts/build-codegraph.sh or configure codegraph.runtime_dir; use Grep/LSP in the meantime")
+	}
+	defer archive.Close()
+	hash := sha256.New()
+	archiveReader := io.TeeReader(archive, hash)
+	zipped := strings.HasSuffix(asset.Name, ".zip")
 	temp, err := os.MkdirTemp(filepath.Dir(dir), ".extract-")
 	if err != nil {
 		return Runtime{}, err
 	}
 	defer os.RemoveAll(temp)
-	if err := extract(ctx, raw, strings.HasSuffix(asset.Name, ".zip"), temp); err != nil {
+	if err := extractReader(ctx, archiveReader, zipped, temp); err != nil {
 		return Runtime{}, fmt.Errorf("extract CodeGraph: %w", err)
+	}
+	if _, err := io.Copy(io.Discard, archiveReader); err != nil {
+		return Runtime{}, err
+	}
+	if got := hex.EncodeToString(hash.Sum(nil)); got != target.SHA256 {
+		return Runtime{}, fmt.Errorf("CodeGraph archive SHA256 mismatch")
 	}
 	r, err := layout(temp)
 	if err != nil {
@@ -148,5 +192,6 @@ func Resolve(ctx context.Context, override, cache string) (Runtime, error) {
 			return Runtime{}, fmt.Errorf("install CodeGraph runtime: %w", err)
 		}
 	}
+	pruneRuntimeSiblings(dir)
 	return layout(dir)
 }

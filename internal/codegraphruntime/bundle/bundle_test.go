@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRuntimeOverrideRequiresNativeExecutable(t *testing.T) {
@@ -88,6 +89,50 @@ func TestPatchedPayloadValidation(t *testing.T) {
 				t.Fatal("accepted invalid runtime")
 			}
 		})
+	}
+}
+
+func TestPruneRuntimeSiblings(t *testing.T) {
+	platformDir := t.TempDir()
+	current := filepath.Join(platformDir, "current")
+	if err := os.MkdirAll(current, 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldInstall := filepath.Join(platformDir, "old-complete")
+	if err := os.MkdirAll(oldInstall, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldInstall, ".complete"), []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	temp := filepath.Join(platformDir, ".extract-crash-leftover")
+	if err := os.MkdirAll(temp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(temp, "payload"), []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(temp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	activeTemp := filepath.Join(platformDir, ".extract-active")
+	if err := os.MkdirAll(activeTemp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(platformDir, "unrelated.txt"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	pruneRuntimeSiblings(current)
+
+	for name, wantPresent := range map[string]bool{"current": true, "old-complete": true, ".extract-crash-leftover": false, ".extract-active": true, "unrelated.txt": true} {
+		_, err := os.Lstat(filepath.Join(platformDir, name))
+		if wantPresent && err != nil {
+			t.Errorf("%s should remain: %v", name, err)
+		} else if !wantPresent && !os.IsNotExist(err) {
+			t.Errorf("%s should be removed, err=%v", name, err)
+		}
 	}
 }
 

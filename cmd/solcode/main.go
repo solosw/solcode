@@ -6,14 +6,20 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
+	"net/url"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -29,6 +35,7 @@ import (
 	"github.com/solosw/solcode/internal/organizer/yzma"
 	"github.com/solosw/solcode/internal/permission"
 	"github.com/solosw/solcode/internal/session"
+	"github.com/solosw/solcode/internal/singleton"
 	"github.com/solosw/solcode/internal/skill"
 	"github.com/solosw/solcode/internal/tool"
 	"github.com/solosw/solcode/internal/trigger"
@@ -53,6 +60,9 @@ func main() {
 	var showVersion bool
 	var acpMode bool
 	var nativeWorker bool
+	var backendMode bool
+	var backendStart bool
+	var standalone bool
 
 	flag.StringVar(&configPath, "config", "", "Path to JSON config file")
 	flag.StringVar(&prompt, "prompt", "", "Prompt to run non-interactively")
@@ -63,6 +73,8 @@ func main() {
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.BoolVar(&acpMode, "acp", false, "Run as an Agent Client Protocol server on stdio")
 	flag.BoolVar(&nativeWorker, "native-worker", false, "Internal: run one isolated llama.cpp generate/embed then exit")
+	flag.BoolVar(&backendMode, "backend", false, "Internal: run singleton ACP backend")
+	flag.BoolVar(&standalone, "standalone", false, "Run without the singleton backend")
 	flag.Parse()
 
 	if addr := os.Getenv("SOLCODE_PPROF_ADDR"); addr != "" {
@@ -93,7 +105,24 @@ func main() {
 		os.Exit(yzma.RunNativeWorker(os.Stdin, os.Stdout))
 	}
 
-	if !acpMode && flag.NArg() > 0 {
+	if flag.NArg() > 0 && strings.EqualFold(flag.Arg(0), "backend") {
+		command := "start"
+		if flag.NArg() > 1 {
+			command = strings.ToLower(strings.TrimSpace(flag.Arg(1)))
+		}
+		if command == "status" || command == "stop" {
+			if err := runBackendCommand(command); err != nil {
+				fmt.Fprintf(os.Stderr, "backend %s: %v\n", command, err)
+				os.Exit(1)
+			}
+			return
+		}
+		if command == "start" {
+			backendStart = true
+		}
+	}
+
+	if !backendMode && !backendStart && !acpMode && flag.NArg() > 0 {
 		switch strings.ToLower(strings.TrimSpace(flag.Arg(0))) {
 		case "acp":
 			acpMode = true
@@ -112,7 +141,7 @@ func main() {
 	if workDir != "" {
 		applyWorkDirOverride(&cfg, workDir)
 	}
-	if modelOverride != "" {
+	if modelOverride != "" && (standalone || backendMode) {
 		cfg.Model = modelOverride
 		if err := cfg.Normalize(); err != nil {
 			fmt.Fprintf(os.Stderr, "model override: %v\n", err)
@@ -120,11 +149,45 @@ func main() {
 		}
 	}
 
-	if acpMode {
-		if prompt != "" {
-			fmt.Fprintln(os.Stderr, "--acp cannot be combined with --prompt")
+	if backendMode {
+		if err := runBackend(cfg, timeout, maxTurns); err != nil {
+			fmt.Fprintf(os.Stderr, "run backend: %v\n", err)
 			os.Exit(1)
 		}
+		return
+	}
+	if backendStart {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		conn, startErr := singletonConnection(ctx, configPath, timeout, maxTurns)
+		cancel()
+		if startErr != nil {
+			fmt.Fprintf(os.Stderr, "start backend: %v\n", startErr)
+			os.Exit(1)
+		}
+		_ = conn.Close()
+		fmt.Println("running")
+		return
+	}
+	if acpMode && prompt != "" {
+		fmt.Fprintln(os.Stderr, "--acp cannot be combined with --prompt")
+		os.Exit(1)
+	}
+	if !standalone && acpMode {
+		if err := runACPProxy(cfg, timeout, maxTurns, configPath); err != nil {
+			fmt.Fprintf(os.Stderr, "run acp: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if !standalone && prompt != "" {
+		if err := runBatchProxy(cfg, prompt, timeout, maxTurns, configPath, modelOverride); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if acpMode {
 		if err := runACP(cfg, timeout, maxTurns); err != nil {
 			fmt.Fprintf(os.Stderr, "run acp: %v\n", err)
 			os.Exit(1)
@@ -133,11 +196,8 @@ func main() {
 	}
 
 	if prompt == "" {
-		if err := runInteractive(cfg, configPath, timeout, maxTurns); err != nil {
-			fmt.Fprintf(os.Stderr, "run tui: %v\n", err)
-			os.Exit(1)
-		}
-		return
+		fmt.Fprintln(os.Stderr, "interactive TUI is disabled; use --acp or --prompt")
+		os.Exit(2)
 	}
 
 	if err := runBatch(cfg, prompt, timeout, maxTurns); err != nil {
@@ -216,11 +276,158 @@ func newAppWithSessionFallback(cfg config.Config, opts ...app.Option) (*app.App,
 	return application, cfg, nil
 }
 
-func runACP(cfg config.Config, timeout time.Duration, maxTurns int) error {
-	server := acp.NewServer(cfg, timeout, maxTurns, version, func(cfg config.Config, opts ...app.Option) (*app.App, config.Config, error) {
+func newACPServer(cfg config.Config, timeout time.Duration, maxTurns int) *acp.Server {
+	return acp.NewServer(cfg, timeout, maxTurns, version, func(cfg config.Config, opts ...app.Option) (*app.App, config.Config, error) {
 		return newAppWithSessionFallback(cfg, opts...)
 	})
-	return server.Serve(context.Background(), os.Stdin, os.Stdout)
+}
+
+func runACP(cfg config.Config, timeout time.Duration, maxTurns int) error {
+	return newACPServer(cfg, timeout, maxTurns).Serve(context.Background(), os.Stdin, os.Stdout)
+}
+
+const backendIdleTimeout = 30 * time.Minute
+
+func backendStartArgs(configPath string, timeout time.Duration, maxTurns int) []string {
+	args := []string{"--backend", "--timeout", timeout.String(), "--max-turns", strconv.Itoa(maxTurns)}
+	if configPath != "" {
+		args = append(args, "--config", configPath)
+	}
+	return args
+}
+
+func singletonConnection(ctx context.Context, configPath string, timeout time.Duration, maxTurns int) (net.Conn, error) {
+	path, err := singleton.DefaultPath()
+	if err != nil {
+		return nil, err
+	}
+	return singleton.Dial(ctx, path, func() error {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		cmd := exec.Command(exe, backendStartArgs(configPath, timeout, maxTurns)...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+		return cmd.Start()
+	})
+}
+
+func runBackendCommand(command string) error {
+	path, err := singleton.DefaultPath()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	switch command {
+	case "status":
+		if singleton.Status(ctx, path) {
+			fmt.Println("running")
+		} else {
+			fmt.Println("stopped")
+		}
+		return nil
+	case "stop":
+		return singleton.Stop(ctx, path)
+	default:
+		return fmt.Errorf("unknown backend command %q", command)
+	}
+}
+
+func runBackend(cfg config.Config, timeout time.Duration, maxTurns int) error {
+	path, err := singleton.DefaultPath()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return singleton.Serve(ctx, path, backendIdleTimeout, func(ctx context.Context, conn net.Conn) {
+		_ = newACPServer(cfg, timeout, maxTurns).ServeConn(ctx, conn)
+	})
+}
+
+func runACPProxy(cfg config.Config, timeout time.Duration, maxTurns int, configPath string) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn, err := singletonConnection(ctx, configPath, timeout, maxTurns)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	go func() { _, _ = io.Copy(conn, os.Stdin); _ = conn.Close() }()
+	_, outputErr := io.Copy(os.Stdout, conn)
+	if outputErr != nil {
+		return outputErr
+	}
+	return nil
+}
+
+func modelOptionValue(options []acp.SessionConfigOption, provider, model string) string {
+	want := model
+	if provider != "" {
+		want = url.QueryEscape(provider) + "/" + url.QueryEscape(model)
+	}
+	for _, option := range options {
+		if option.ID != "model" {
+			continue
+		}
+		for _, choice := range option.Options {
+			if choice.Value == want || (provider == "" && choice.Value == model) {
+				return choice.Value
+			}
+		}
+	}
+	return ""
+}
+
+func runBatchProxy(cfg config.Config, prompt string, timeout time.Duration, maxTurns int, configPath, modelOverride string) error {
+	ctx, cancel := conversationContext(timeout)
+	defer cancel()
+	conn, err := singletonConnection(ctx, configPath, timeout, maxTurns)
+	if err != nil {
+		return err
+	}
+	var output strings.Builder
+	client := acp.NewClient(conn, func(method string, raw json.RawMessage) {
+		if method != acp.MethodSessionUpdate {
+			return
+		}
+		var update acp.SessionUpdateParams
+		if json.Unmarshal(raw, &update) != nil || update.Update.Content == nil {
+			return
+		}
+		if update.Update.SessionUpdate == "agent_message_chunk" {
+			output.WriteString(update.Update.Content.Text)
+		}
+	})
+	defer client.Close()
+	if err := client.Call(ctx, acp.MethodInitialize, acp.InitializeParams{ProtocolVersion: 1}, &acp.InitializeResult{}); err != nil {
+		return err
+	}
+	var created acp.SessionNewResult
+	if err := client.Call(ctx, acp.MethodSessionNew, acp.SessionNewParams{Cwd: cfg.WorkDir}, &created); err != nil {
+		return err
+	}
+	if modelOverride != "" {
+		modelValue := modelOptionValue(created.ConfigOptions, cfg.Provider, modelOverride)
+		if modelValue == "" {
+			return fmt.Errorf("model %q is not available for provider %q in the running backend", modelOverride, cfg.Provider)
+		}
+		if err := client.Call(ctx, acp.MethodSessionSetConfigOption, acp.SessionSetConfigOptionParams{SessionID: created.SessionID, ConfigID: "model", Type: "select", Value: modelValue}, &acp.SessionSetConfigOptionResult{}); err != nil {
+			return fmt.Errorf("select model %q: %w", modelOverride, err)
+		}
+	}
+	var result acp.SessionPromptResult
+	err = client.Call(ctx, acp.MethodSessionPrompt, acp.SessionPromptParams{SessionID: created.SessionID, Prompt: []acp.ContentBlock{{Type: "text", Text: prompt}}}, &result)
+	if err != nil {
+		return fmt.Errorf("run prompt: %w", err)
+	}
+	text := output.String()
+	fmt.Print(text)
+	if text != "" && text[len(text)-1] != '\n' {
+		fmt.Println()
+	}
+	return nil
 }
 
 func runBatch(cfg config.Config, prompt string, timeout time.Duration, maxTurns int) error {

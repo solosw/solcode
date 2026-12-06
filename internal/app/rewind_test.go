@@ -660,6 +660,157 @@ func TestDiskBaselineChildSessionUsesParentTurn(t *testing.T) {
 	}
 }
 
+func TestChildTodoMemoryKeepsParentCheckpointActive(t *testing.T) {
+	a := newTodoMemoryApp(t)
+	work := a.Config.WorkDir
+	path := filepath.Join(work, "a.txt")
+	if err := os.WriteFile(path, []byte("parent original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, end, err := a.beginCheckpointRun(t.Context(), "parent-session", work, "child work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	parentStore := a.ckpt.store
+	uctx := &tool.UseContext{WorkDir: work, SessionID: "child-session", AgentRole: "task"}
+	a.bindRunCheckpoint(runCtx, uctx)
+
+	a.recordTodoSessionMemory(runCtx, "child-session", work, []tool.TodoItem{{ID: "child", Content: "edit a.txt", Status: "in_progress"}})
+	_, todos := todoSnapshot(t, a, "child-session", work)
+	if len(todos) != 1 || todos[0].ID != "child" {
+		t.Fatalf("child todo not recorded: %+v", todos)
+	}
+	reg := tool.NewRegistry()
+	reg.Register(tool.NewBashTool())
+	result := engine.NewToolExecutor(reg, nil).Execute(runCtx, engine.ToolCall{Name: tool.BashToolName, Input: json.RawMessage(`{"command":"printf child > a.txt"}`)}, engine.ToolEnv{UseContext: uctx})
+	if result.IsError {
+		t.Fatalf("child Bash after TodoWrite failed: %+v", result.Content)
+	}
+	if a.ckpt.store != parentStore || a.fingerprintBaseline() == nil {
+		t.Fatal("child TodoWrite replaced the parent checkpoint")
+	}
+	turn, files := a.checkpointTurnAndFiles("parent-session", work)
+	if turn != 0 || len(files) != 1 || files[0] != "a.txt" || storeActiveTurnPrompt(a, "parent-session", work) != "child work" {
+		t.Fatalf("parent checkpoint: turn=%d files=%v", turn, files)
+	}
+	end()
+	restored, err := a.RewindCode("parent-session", work, 0)
+	if err != nil || len(restored.Errors) != 0 {
+		t.Fatalf("undo=%+v err=%v", restored, err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "parent original" {
+		t.Fatalf("undo=%q err=%v", got, err)
+	}
+}
+
+func TestCheckpointQueriesKeepRunningBashActive(t *testing.T) {
+	for _, query := range []string{"same-session", "other-session", "other-workdir"} {
+		t.Run(query, func(t *testing.T) {
+			work, otherWork := t.TempDir(), t.TempDir()
+			a := &App{Config: config.Config{WorkDir: work, Session: config.SessionConfig{Dir: t.TempDir()}}}
+			// Give the other session a checkpoint to list and name.
+			endOther, err := a.beginCheckpointTurn("other-session", work, "other prompt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			endOther()
+			path := filepath.Join(work, "a.txt")
+			if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runCtx, end, err := a.beginCheckpointRun(t.Context(), "parent-session", work, "parent prompt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer end()
+			parentStore := a.ckpt.store
+			uctx := &tool.UseContext{WorkDir: work, SessionID: "parent-session"}
+			a.bindRunCheckpoint(runCtx, uctx)
+			original := "original"
+			if err := uctx.PrepareCheckpoint(path, &original); err != nil {
+				t.Fatal(err)
+			}
+			reg := tool.NewRegistry()
+			reg.Register(tool.NewBashTool())
+			x := engine.NewToolExecutor(reg, nil)
+			started, proceed := make(chan struct{}), make(chan struct{})
+			ctx, cancel := context.WithTimeout(runCtx, 10*time.Second)
+			done := make(chan engine.ToolResult, 1)
+			finished := make(chan struct{})
+			defer func() {
+				cancel()
+				<-finished
+			}()
+			go func() {
+				defer close(finished)
+				done <- x.Execute(ctx, engine.ToolCall{Name: tool.BashToolName, Input: json.RawMessage(`{"command":"printf changed > a.txt; printf command-output"}`)}, engine.ToolEnv{
+					UseContext: uctx,
+					OnInvokeStart: func() {
+						close(started)
+						select {
+						case <-proceed:
+						case <-ctx.Done():
+						}
+					},
+				})
+			}()
+			select {
+			case <-started:
+			case result := <-done:
+				t.Fatalf("Bash stopped before invocation: %+v", result.Content)
+			case <-ctx.Done():
+				t.Fatal("Bash did not reach invocation")
+			}
+
+			sessionID, queryWork := "parent-session", work
+			if query == "other-session" {
+				sessionID = "other-session"
+			}
+			if query == "other-workdir" {
+				queryWork = otherWork
+			}
+			listed, err := a.ListCheckpoints(sessionID, queryWork)
+			if err != nil || len(listed) != 1 {
+				t.Fatalf("list=%+v err=%v", listed, err)
+			}
+			if _, err := a.NameCheckpoint(sessionID, queryWork, 0, "queried"); err != nil {
+				t.Fatal(err)
+			}
+			turn, files := a.checkpointTurnAndFiles(sessionID, queryWork)
+			prompt := storeActiveTurnPrompt(a, sessionID, queryWork)
+			if query == "same-session" && (turn != 0 || len(files) != 1 || files[0] != "a.txt" || prompt != "parent prompt") {
+				t.Fatalf("active query: turn=%d files=%v prompt=%q", turn, files, prompt)
+			}
+			close(proceed)
+			select {
+			case result := <-done:
+				if result.IsError || result.Content == nil || !strings.Contains(result.Content.Text, "command-output") {
+					t.Fatalf("Bash result lost after checkpoint query: %+v", result.Content)
+				}
+			case <-ctx.Done():
+				t.Fatal("Bash did not finish")
+			}
+			if a.ckpt.store != parentStore || a.fingerprintBaseline() == nil {
+				t.Fatal("checkpoint query replaced active parent store or baseline")
+			}
+			if files := parentStore.TurnFiles(0); len(files) != 1 || files[0] != "a.txt" {
+				t.Fatalf("parent captures=%v", files)
+			}
+			end()
+			restored, err := a.RewindCode("parent-session", work, 0)
+			if err != nil || len(restored.Errors) != 0 {
+				t.Fatalf("undo=%+v err=%v", restored, err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != "original" {
+				t.Fatalf("undo=%q err=%v", got, err)
+			}
+		})
+	}
+}
+
 func TestDiskBaselineOrdinaryCheckpointDirectoryIsIncluded(t *testing.T) {
 	work := t.TempDir()
 	a := &App{Config: config.Config{WorkDir: work, Session: config.SessionConfig{Dir: t.TempDir()}}}

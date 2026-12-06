@@ -212,7 +212,7 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 	if err := ctx.Err(); err != nil {
 		return ToolResult{Content: tool.ErrorResult(err.Error()), IsError: true}
 	}
-	if env.UseContext != nil && env.UseContext.CheckCheckpoint != nil {
+	if env.UseContext != nil && env.UseContext.CheckCheckpoint != nil && (tool.CheckpointableFileTool(selected.Name()) || tool.FingerprintCheckpointTool(selected.Name())) {
 		if err := env.UseContext.CheckCheckpoint(); err != nil {
 			return ToolResult{Content: tool.ErrorResult(err.Error()), IsError: true}
 		}

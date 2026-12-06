@@ -142,6 +142,10 @@ func TestACPSubagentRoutingAndTools(t *testing.T) {
 	if last == nil || last.State != "idle" || last.StopReason != StopReasonEndTurn {
 		t.Fatalf("terminal state = %+v", last)
 	}
+	child := root.subagents["agent-a"]
+	if child == nil || child.session.toolCalls != nil || child.session.toolCallsByID != nil || child.session.toolTerminals != nil || child.session.lastToolInput != nil {
+		t.Fatal("completed child retained transient tool state")
+	}
 }
 
 func TestACPSubagentResumeAndLateEvents(t *testing.T) {

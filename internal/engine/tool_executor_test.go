@@ -56,6 +56,32 @@ func TestTimeoutForRegularToolIsTwoMinutes(t *testing.T) {
 	}
 }
 
+func TestExpiredCheckpointDoesNotBlockUnrelatedTools(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		blocked bool
+	}{
+		{name: tool.ViewToolName},
+		{name: tool.TodoWriteToolName},
+		{name: tool.EditToolName, blocked: true},
+		{name: tool.BashToolName, blocked: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reg := tool.NewRegistry()
+			reg.Register(timeoutTestTool{name: test.name})
+			result := NewToolExecutor(reg, nil).Execute(context.Background(), ToolCall{
+				Name: test.name, Input: json.RawMessage(`{"path":"file.txt"}`),
+			}, ToolEnv{UseContext: &tool.UseContext{
+				WorkDir:         t.TempDir(),
+				CheckCheckpoint: func() error { return context.Canceled },
+			}})
+			if result.IsError != test.blocked {
+				t.Fatalf("IsError=%v, want %v: %+v", result.IsError, test.blocked, result)
+			}
+		})
+	}
+}
+
 func TestAllowedToolsIsExecutorOnly(t *testing.T) {
 	reg := tool.NewRegistry()
 	reg.Register(

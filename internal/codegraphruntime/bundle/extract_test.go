@@ -102,7 +102,7 @@ func TestExtractTarAndCancelledContext(t *testing.T) {
 	_ = tw.Close()
 	_ = gz.Close()
 	dir := t.TempDir()
-	if err := extract(context.Background(), buf.Bytes(), false, dir); err != nil {
+	if err := extractReader(context.Background(), bytes.NewReader(buf.Bytes()), false, dir); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "codegraph"))

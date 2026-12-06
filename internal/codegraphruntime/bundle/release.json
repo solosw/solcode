@@ -30,7 +30,7 @@
   },
   "patch": {
     "revision": "solcode-external-index-v1",
-    "sha256": "31acd52422c0ffdb3658ae64a842696cbf5efa943ce97cea0fbdc8ebb54d4636",
+    "sha256": "180265a8f6cc96421725b628c45df203632bd34f0b726c332f8a1970a75bdb52",
     "rust": "1.98.0"
   }
 }

@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
@@ -210,7 +211,15 @@ func (b *bashTool) Invoke(ctx context.Context, uctx *UseContext, input json.RawM
 
 	var stdoutBuf, stderrBuf safeBuffer
 	exitCode, execErr := b.runCommandTo(execCtx, params.Command, workDir, &stdoutBuf, &stderrBuf)
-	return formatCommandResult(stdoutBuf.String(), stderrBuf.String(), exitCode, execErr, execCtx.Err() == context.DeadlineExceeded), nil
+	execErr = errors.Join(execErr, closeCommandOutput(&stdoutBuf, &stderrBuf))
+	result := formatCommandResult(stdoutBuf.String(), stderrBuf.String(), exitCode, execErr, execCtx.Err() == context.DeadlineExceeded)
+	if path := stdoutBuf.outputPath(); path != "" {
+		result.Text += "\nFull stdout: " + path
+	}
+	if path := stderrBuf.outputPath(); path != "" {
+		result.Text += "\nFull stderr: " + path
+	}
+	return result, nil
 }
 
 // invokeBackgroundAndWait starts the command under BackgroundJobs and blocks
@@ -265,9 +274,8 @@ func (b *bashTool) invokeBackgroundAndWait(ctx context.Context, command, workDir
 	return &ContentBlock{Type: "text", Text: text, IsError: isErr}, nil
 }
 
-func formatCommandResult(stdoutRaw, stderrRaw string, exitCode int, execErr error, timedOut bool) *ContentBlock {
-	stdout := TruncateOutput(stdoutRaw, MaxOutputLength)
-	stderr := TruncateOutput(stderrRaw, MaxOutputLength)
+// stdout and stderr are already bounded previews from safeBuffer.
+func formatCommandResult(stdout, stderr string, exitCode int, execErr error, timedOut bool) *ContentBlock {
 
 	var result strings.Builder
 	if stdout != "" {
@@ -314,9 +322,13 @@ func (b *bashTool) runCommandTo(ctx context.Context, command, workDir string, st
 	}
 	if stdoutW == nil {
 		stdoutW = &safeBuffer{}
+		defer stdoutW.remove()
+		defer stdoutW.close()
 	}
 	if stderrW == nil {
 		stderrW = &safeBuffer{}
+		defer stderrW.remove()
+		defer stderrW.close()
 	}
 
 	if b.sandboxPolicy.Enabled {
@@ -329,13 +341,9 @@ func (b *bashTool) runCommandTo(ctx context.Context, command, workDir string, st
 			Program: program,
 			Args:    args,
 		})
-		if result.Stdout != "" {
-			_, _ = stdoutW.Write([]byte(result.Stdout))
-		}
-		if result.Stderr != "" {
-			_, _ = stderrW.Write([]byte(result.Stderr))
-		}
-		return result.ExitCode, err
+		_, stdoutErr := stdoutW.Write([]byte(result.Stdout))
+		_, stderrErr := stderrW.Write([]byte(result.Stderr))
+		return result.ExitCode, errors.Join(err, stdoutErr, stderrErr)
 	}
 
 	cmd := shell.Command(ctx, command)

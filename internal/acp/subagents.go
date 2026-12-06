@@ -111,6 +111,14 @@ func (s *Server) emitSubagentProgress(root *acpSession, event tool.AgentProgress
 		}
 		child.finished = true
 		s.emitSubagentState(child, state)
+		// Completed children remain discoverable by identity, while transient
+		// tool and progress payloads are no longer needed after the terminal event.
+		child.session.toolCalls = nil
+		child.session.toolCallsByID = nil
+		child.session.toolTerminals = nil
+		child.session.lastToolInput = nil
+		child.session.agentToolCalls = nil
+		child.session.agentProgressLines = nil
 	}
 }
 

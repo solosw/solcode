@@ -2,7 +2,9 @@ package tool
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +29,8 @@ type JobSnapshot struct {
 	ExitCode   int
 	Stdout     string
 	Stderr     string
+	StdoutPath string
+	StderrPath string
 	Error      string
 	StartedAt  time.Time
 	FinishedAt time.Time
@@ -62,21 +66,118 @@ type backgroundJob struct {
 	done   chan struct{}
 }
 
+// safeBuffer keeps only a bounded preview in memory. Larger streams are
+// retained in a private temporary file, never read back into a full string.
 type safeBuffer struct {
-	mu sync.Mutex
-	b  strings.Builder
+	mu    sync.Mutex
+	b     strings.Builder
+	tail  []byte
+	total int
+	lines int
+	file  *os.File
+	path  string
+	err   error
 }
 
 func (s *safeBuffer) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.b.Write(p)
+	if s.err != nil {
+		// Keep draining the pipe: stopping io.Copy here can block the child
+		// before it exits. The owner reports the retained error from close.
+		return len(p), nil
+	}
+	if s.path == "" && s.b.Len()+len(p) <= MaxOutputLength {
+		s.total += len(p)
+		s.lines += strings.Count(string(p), "\n")
+		return s.b.Write(p)
+	}
+	if s.path == "" {
+		f, err := os.CreateTemp("", "solcode-bash-output-*")
+		if err != nil {
+			s.err = fmt.Errorf("store Bash output: %w", err)
+			return len(p), nil
+		}
+		prior := s.b.String()
+		if _, err = f.WriteString(prior); err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			s.err = fmt.Errorf("store Bash output: %w", err)
+			return len(p), nil
+		}
+		s.file, s.path = f, f.Name()
+		half := MaxOutputLength / 2
+		head := strings.Clone(prior[:min(len(prior), half)])
+		s.tail = append([]byte(nil), prior[max(0, len(prior)-half):]...)
+		s.b.Reset()
+		s.b.WriteString(head)
+	}
+	n, err := s.file.Write(p)
+	s.total += n
+	s.lines += strings.Count(string(p[:n]), "\n")
+	half := MaxOutputLength / 2
+	if s.b.Len() < half {
+		s.b.Write(p[:min(n, half-s.b.Len())])
+	}
+	if n >= half {
+		s.tail = append(s.tail[:0], p[n-half:n]...)
+	} else {
+		keep := min(len(s.tail), half-n)
+		copy(s.tail, s.tail[len(s.tail)-keep:])
+		s.tail = append(s.tail[:keep], p[:n]...)
+	}
+	if err != nil {
+		s.err = fmt.Errorf("store Bash output: %w", err)
+	}
+	return len(p), nil
 }
 
 func (s *safeBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.b.String()
+	if s.path == "" {
+		return s.b.String()
+	}
+	omitted := s.lines - strings.Count(s.b.String(), "\n") - strings.Count(string(s.tail), "\n")
+	return fmt.Sprintf("%s\n\n... [%d lines truncated] ...\n\n%s", s.b.String(), omitted, s.tail)
+}
+
+func (s *safeBuffer) outputPath() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return ""
+	}
+	return s.path
+}
+
+func (s *safeBuffer) close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file != nil {
+		s.err = errors.Join(s.err, s.file.Close())
+		s.file = nil
+	}
+	return s.err
+}
+
+func closeCommandOutput(stdout, stderr *safeBuffer) error {
+	var errs []error
+	if err := stdout.close(); err != nil {
+		errs = append(errs, fmt.Errorf("stdout: %w", err))
+	}
+	if err := stderr.close(); err != nil {
+		errs = append(errs, fmt.Errorf("stderr: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+func (s *safeBuffer) remove() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.path != "" {
+		_ = os.Remove(s.path)
+	}
 }
 
 // defaultBackgroundJobs is the process-wide registry used by Bash and Wait.
@@ -137,6 +238,7 @@ func (m *BackgroundJobs) StartWithContext(parent context.Context, command, workD
 		defer close(job.done)
 		defer cancel()
 		code, err := run(ctx, job.stdout, job.stderr)
+		err = errors.Join(err, closeCommandOutput(job.stdout, job.stderr))
 		job.mu.Lock()
 		defer job.mu.Unlock()
 		job.finishedAt = time.Now()
@@ -299,6 +401,8 @@ func (m *BackgroundJobs) trimLocked() {
 				// Keep running jobs; stop trimming to avoid dropping live work.
 				return
 			}
+			job.stdout.remove()
+			job.stderr.remove()
 			delete(m.jobs, oldest)
 		}
 		m.order = m.order[1:]
@@ -319,8 +423,10 @@ func (j *backgroundJob) snapshot() JobSnapshot {
 		WorkDir:    j.workDir,
 		Status:     j.status,
 		ExitCode:   j.exitCode,
-		Stdout:     TruncateOutput(j.stdout.String(), MaxOutputLength),
-		Stderr:     TruncateOutput(j.stderr.String(), MaxOutputLength),
+		Stdout:     j.stdout.String(),
+		Stderr:     j.stderr.String(),
+		StdoutPath: j.stdout.outputPath(),
+		StderrPath: j.stderr.outputPath(),
 		Error:      j.errText,
 		StartedAt:  j.startedAt,
 		FinishedAt: finished,
@@ -355,6 +461,12 @@ func formatJobSnapshot(snap JobSnapshot) string {
 		if !strings.HasSuffix(snap.Stderr, "\n") {
 			b.WriteByte('\n')
 		}
+	}
+	if snap.StdoutPath != "" {
+		fmt.Fprintf(&b, "\nFull stdout: %s (retained until this job is evicted)\n", snap.StdoutPath)
+	}
+	if snap.StderrPath != "" {
+		fmt.Fprintf(&b, "\nFull stderr: %s (retained until this job is evicted)\n", snap.StderrPath)
 	}
 	if snap.Stdout == "" && snap.Stderr == "" && snap.Status != JobRunning {
 		b.WriteString("\n(no output)\n")

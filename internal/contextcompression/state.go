@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -134,8 +135,23 @@ func (s *State) Sync(messages []sdk.MessageParam) error {
 		return fmt.Errorf("unsupported context state version %d", s.Version)
 	}
 	s.Version = 1
+	// Checkpoints normally append to an immutable prefix. Preserve its refs
+	// directly instead of JSON-encoding every old payload twice. A changed
+	// prefix still uses the ordered content matching below (overlays, forks).
+	prefix := 0
+	for prefix < len(s.Active) && prefix < len(messages) {
+		m, err := s.message(s.Active[prefix])
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(m, messages[prefix]) {
+			break
+		}
+		prefix++
+	}
 	positions := map[string][]int{}
-	for i, r := range s.Active {
+	for i := prefix; i < len(s.Active); i++ {
+		r := s.Active[i]
 		m, err := s.message(r)
 		if err != nil {
 			return err
@@ -143,9 +159,10 @@ func (s *State) Sync(messages []sdk.MessageParam) error {
 		k := key(m)
 		positions[k] = append(positions[k], i)
 	}
-	active := make([]string, 0, len(messages))
-	cursor := 0
-	for _, m := range messages {
+	active := make([]string, prefix, len(messages))
+	copy(active, s.Active[:prefix])
+	cursor := prefix
+	for _, m := range messages[prefix:] {
 		k := key(m)
 		found := -1
 		for _, p := range positions[k] {

@@ -1,3 +1,27 @@
+diff --git a/crates/codegraph-core/src/config.rs b/crates/codegraph-core/src/config.rs
+index 13eff20..04a4ba3 100644
+--- a/crates/codegraph-core/src/config.rs
++++ b/crates/codegraph-core/src/config.rs
+@@ -71,16 +71,9 @@ pub struct IndexingConfig {
+     /// `docs/gen`, `gen*`); honored by index and sync. Off by default.
+     #[serde(default)]
+     pub exclude: Vec<String>,
+-    /// Root-relative path patterns for first-party source to force INTO the
+-    /// index even when `.gitignore` (or the default `ignore_paths`) would drop
+-    /// it — the case being a project under a second VCS (SVN, Perforce) that
+-    /// `.gitignore`s its own real source out of Git yet still wants it indexed.
+-    /// Same matcher as `.gitignore`/`exclude` (`Tools/`, `Local/ts/`, `gen*`),
+-    /// matched against root-relative paths. Complements `exclude` (its
+-    /// opposite). Precedence: a built-in `ignore_dirs` skip
+-    /// (`node_modules`/`dist`/…) is NEVER re-included, and an explicit
+-    /// `exclude` still wins over `include`. Off by default (empty = today's
+-    /// behavior byte-identical). #1063.
++    /// Root-relative patterns restoring source excluded by configured
++    /// `ignore_paths`. Git ignore rules, dependency directory filters and
++    /// explicit `exclude` take precedence and cannot be undone by include.
+     #[serde(default)]
+     pub include: Vec<String>,
+     /// Root-relative gitignore-style patterns for source that remains indexed
 diff --git a/crates/codegraph-core/src/index_paths.rs b/crates/codegraph-core/src/index_paths.rs
 index 5217b5f..7b71f82 100644
 --- a/crates/codegraph-core/src/index_paths.rs
@@ -217,6 +241,418 @@ index 328c516..8d7f2ed 100644
      /// A watchdog still needs to wake every poll interval to run the supervision
      /// check (host-death detection is a poll, not an event), but the *shutdown*
      /// signal must wake it immediately. With a plain `thread::sleep`, a signal
+diff --git a/crates/codegraph-extract/src/engine.rs b/crates/codegraph-extract/src/engine.rs
+index f92413c..564b2e2 100644
+--- a/crates/codegraph-extract/src/engine.rs
++++ b/crates/codegraph-extract/src/engine.rs
+@@ -9,10 +9,10 @@ use codegraph_core::config::{Config, IndexingConfig};
+ use codegraph_core::types::{ExtractionResult, Language};
+ use rayon::prelude::*;
+ use regex::Regex;
+-use std::collections::{BTreeMap, HashSet};
++use std::collections::{BTreeMap, HashMap, HashSet};
+ use std::fs;
+ use std::path::{Path, PathBuf};
+-use std::sync::{Arc, OnceLock};
++use std::sync::{Arc, OnceLock, RwLock};
+ use std::time::Instant;
+ use tree_sitter::Parser;
+
+@@ -678,6 +678,18 @@ pub fn scan_membership(
+     options: &ExtractOptions,
+     relative: &str,
+     dir: bool,
++) -> Membership {
++    let gitignore = RootGitignore::load(root);
++    scan_membership_with_gitignore(root, options, relative, dir, &gitignore)
++}
++
++/// Reuse one scope's ignore matcher when classifying multiple changed paths.
++pub fn scan_membership_with_gitignore(
++    root: &Path,
++    options: &ExtractOptions,
++    relative: &str,
++    dir: bool,
++    gitignore: &RootGitignore,
+ ) -> Membership {
+     let components = relative
+         .split('/')
+@@ -691,7 +703,6 @@ pub fn scan_membership(
+         .iter()
+         .map(String::as_str)
+         .collect::<HashSet<_>>();
+-    let gitignore = RootGitignore::load(root);
+     let pattern_sets: Vec<&[String]> = vec![&options.ignore_paths, &options.exclude];
+     let include = IncludeSet::new(&options.include, &options.exclude);
+     let reserved_roots = codegraph_core::IndexPaths::reserved_index_roots(
+@@ -809,6 +820,29 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
+     Ok(walk.finish())
+ }
+
++/// Membership rules changed independently of the upstream package version.
++pub const PROJECT_SOURCE_POLICY_VERSION: u32 = 3;
++
++/// Dependencies and build output are never project source, including when an
++/// older project config replaces the default ignore list. Call for directories.
++pub fn is_project_dependency_dir(path: &Path, relative: &str) -> bool {
++    let name = relative.rsplit('/').next().unwrap_or(relative);
++    (matches!(
++        name,
++        "node_modules"
++            | "vendor"
++            | "target"
++            | "build"
++            | "dist"
++            | ".venv"
++            | "venv"
++            | "site-packages"
++            | "dist-packages"
++    ) && !(name == "build" && codegraph_core::config::is_jvm_source_build_dir(relative)))
++        || name.starts_with(".venv-")
++        || path.join("pyvenv.cfg").is_file()
++}
++
+ /// The scan's per-entry rules, shared by the walk and [`scan_membership`] so
+ /// that single-path membership cannot drift from what the walk yields.
+ struct ScanRules<'a> {
+@@ -854,20 +888,26 @@ impl ScanRules<'_> {
+             (dir == self.root && name == ".git") || self.reserved_roots.contains(path);
+         // `build` is also a legal JVM package segment: keep it under a
+         // conventional source root while still pruning build output (#1642).
+-        let jvm_package = name == "build"
+-            && codegraph_core::config::is_jvm_source_build_dir(relative)
+-            && resolves_to_dir();
+-        is_reserved_root_here || (self.ignored_dirs.contains(name) && !jvm_package)
++        let is_dir = resolves_to_dir();
++        let jvm_package =
++            name == "build" && codegraph_core::config::is_jvm_source_build_dir(relative) && is_dir;
++        is_reserved_root_here
++            || (self.ignored_dirs.contains(name) && !jvm_package)
++            || (is_dir && is_project_dependency_dir(path, relative))
+     }
+
+     fn decide(&self, relative: &str, is_dir: bool, above: GitignoreAncestry) -> EntryDecision {
+         let own = self.gitignore.matched(relative, is_dir);
+-        let ignored = is_path_ignored(relative, self.pattern_sets, above.decide(own));
++        let gitignored = above.decide(own);
++        // Git's scope is final: includes may recover configured exclusions,
++        // but must not force a walk through ignored dependency/output trees.
++        if gitignored == Some(true) {
++            return EntryDecision::Skip;
++        }
++        let ignored = is_path_ignored(relative, self.pattern_sets, gitignored);
+         if is_dir {
+-            // A model-ignored dir is normally pruned before descent, so a FILE
+-            // include under a gitignored ancestor would never be reached.
+-            // Descend anyway when this dir is an ancestor of (or matches) an
+-            // include pattern; files inside are still pruned unless force-included.
++            // Includes may restore configured path exclusions. Git-ignored
++            // directories have already been pruned above.
+             if ignored && !self.include.wants_descend(relative) {
+                 EntryDecision::Skip
+             } else {
+@@ -1104,62 +1144,189 @@ pub fn read_repository_exclude(root: &Path) -> Option<String> {
+     }
+ }
+
+-/// The project-root `.gitignore`, together with the repository's own
+-/// [`REPOSITORY_EXCLUDE`], read with git's own rules through the `ignore`
+-/// crate, as upstream reads them with the `ignore` package: a leading or inner
+-/// `/` anchors a rule to the root, a slash-less rule applies at any depth, `*`
+-/// and `**` glob, a trailing `/` matches directories only, and `!` re-includes.
+-/// git ranks a `.gitignore` above the exclude file, so the exclude rules are
+-/// read first and a `.gitignore` line wins a conflict with them. Shared with
+-/// `codegraph-watch`, so the watcher's verdict is the scan's by construction.
+-/// An unreadable, non-UTF-8 or NUL-laden `.gitignore` is treated as absent and
+-/// an unparseable line is skipped, never fatal.
++// Match the watcher's repository selection isolation: hook environments must
++// not redirect ignore queries to an unrelated repository.
++fn ignore_git_command(root: &Path) -> std::process::Command {
++    let mut command = std::process::Command::new("git");
++    command.arg("-C").arg(root);
++    for variable in [
++        "GIT_DIR",
++        "GIT_WORK_TREE",
++        "GIT_COMMON_DIR",
++        "GIT_INDEX_FILE",
++        "GIT_OBJECT_DIRECTORY",
++        "GIT_NAMESPACE",
++        "GIT_PREFIX",
++    ] {
++        command.env_remove(variable);
++    }
++    command
++}
++
++/// Git's global exclude file, honoring repository-local core.excludesFile and
++/// Git's own config includes/path expansion. Resolve once per scope, not per file.
++pub fn global_excludes_file(root: &Path) -> Option<PathBuf> {
++    let output = ignore_git_command(root)
++        .args(["config", "--path", "--null", "--get", "core.excludesFile"])
++        .stdin(std::process::Stdio::null())
++        .output()
++        .ok();
++    if let Some(output) = output.filter(|output| output.status.success()) {
++        let path = String::from_utf8(output.stdout).ok()?;
++        let path = path.trim_end_matches('\0');
++        return (!path.is_empty()).then(|| {
++            let path = PathBuf::from(path);
++            if path.is_absolute() {
++                path
++            } else {
++                git_ignore_root(root).join(path)
++            }
++        });
++    }
++    std::env::var_os("XDG_CONFIG_HOME")
++        .filter(|path| !path.is_empty())
++        .map(PathBuf::from)
++        .or_else(|| {
++            std::env::var_os("HOME")
++                .or_else(|| std::env::var_os("USERPROFILE"))
++                .map(|home| PathBuf::from(home).join(".config"))
++        })
++        .map(|config| config.join("git/ignore"))
++}
++
++fn read_ignore_file(path: &Path) -> Option<String> {
++    if !fs::metadata(path).ok()?.is_file() {
++        return None;
++    }
++    match read_source_file(path, ".gitignore", REPOSITORY_EXCLUDE_MAX_BYTES)
++        .ok()?
++        .1
++    {
++        SourceText::Text(text) if !text.contains('\0') => Some(text),
++        _ => None,
++    }
++}
++
++fn ignore_matcher(texts: impl IntoIterator<Item = String>) -> Option<ignore::gitignore::Gitignore> {
++    let mut builder = ignore::gitignore::GitignoreBuilder::new(".");
++    for text in texts {
++        for line in text.trim_start_matches('\u{feff}').lines() {
++            let _ = builder.add_line(None, line);
++        }
++    }
++    builder.build().ok().filter(|matcher| !matcher.is_empty())
++}
++
++/// The enclosing worktree root determines anchored Git ignore patterns even
++/// when the addressed project is a monorepo subdirectory.
++pub fn git_ignore_root(root: &Path) -> PathBuf {
++    ignore_git_command(root)
++        .args(["rev-parse", "--show-toplevel"])
++        .stdin(std::process::Stdio::null())
++        .output()
++        .ok()
++        .filter(|output| output.status.success())
++        .and_then(|output| String::from_utf8(output.stdout).ok())
++        .map(|path| {
++            let path = PathBuf::from(path.trim_end_matches(['\r', '\n']));
++            path.canonicalize().unwrap_or(path)
++        })
++        .unwrap_or_else(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
++}
++
++/// Git ignore precedence shared by scan and watcher: global, repository exclude,
++/// root .gitignore, then each nested .gitignore. Cache nested files on demand so
++/// ignored dependency trees are never traversed merely to discover ignore rules.
+ #[derive(Debug, Clone, Default)]
+ pub struct RootGitignore {
++    root: PathBuf,
++    prefix: String,
+     matcher: Option<ignore::gitignore::Gitignore>,
++    nested: Arc<RwLock<HashMap<String, Option<ignore::gitignore::Gitignore>>>>,
+ }
+
+ impl RootGitignore {
+     pub fn load(root: &Path) -> Self {
+-        let gitignore = fs::read_to_string(root.join(".gitignore"))
++        let git_root = git_ignore_root(root);
++        let project = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
++        let prefix = project
++            .strip_prefix(&git_root)
+             .ok()
+-            .filter(|text| !text.contains('\0'));
+-        // Rooted at `.` so a root-relative candidate is never prefix-stripped.
+-        let mut builder = ignore::gitignore::GitignoreBuilder::new(".");
+-        for text in [read_repository_exclude(root), gitignore]
++            .map(normalize_path)
++            .unwrap_or_default();
++        let matcher = ignore_matcher(
++            [
++                global_excludes_file(root).and_then(|path| read_ignore_file(&path)),
++                read_repository_exclude(&git_root),
++                read_ignore_file(&git_root.join(".gitignore")),
++            ]
+             .into_iter()
+-            .flatten()
+-        {
+-            for line in text.lines() {
+-                // An invalid glob drops only its own line; the rest still apply.
+-                let _ = builder.add_line(None, line);
+-            }
++            .flatten(),
++        );
++        Self {
++            root: git_root,
++            prefix,
++            matcher,
++            nested: Arc::default(),
+         }
+-        let matcher = builder.build().ok().filter(|matcher| !matcher.is_empty());
+-        Self { matcher }
+     }
+
+-    /// The root `.gitignore` verdict for `relative` (root-relative,
+-    /// `/`-separated): `Some(true)` ignored, `Some(false)` re-included, `None`
+-    /// undecided. Walks the directories above it; the scan instead carries
+-    /// that state down its walk in a [`GitignoreAncestry`].
++    /// Some(true) is ignored, Some(false) re-included, None undecided. An ignored
++    /// ancestor cannot be re-included by a descendant's rule, as in Git itself.
+     pub fn verdict(&self, relative: &str, is_dir: bool) -> Option<bool> {
+-        self.matcher.as_ref()?;
+-        let above = relative
+-            .match_indices('/')
+-            .fold(GitignoreAncestry::default(), |above, (end, _)| {
+-                above.child(self.matched(&relative[..end], true))
+-            });
+-        above.decide(self.matched(relative, is_dir))
++        self.matched(relative, is_dir)
+     }
+
+-    /// The last rule matching `relative` itself, ignoring its ancestors.
+     fn matched(&self, relative: &str, is_dir: bool) -> Option<bool> {
+-        match self.matcher.as_ref()?.matched(relative, is_dir) {
++        let full = if self.prefix.is_empty() {
++            relative.to_string()
++        } else {
++            format!("{}/{relative}", self.prefix)
++        };
++        let relative = full.as_str();
++        let mut above = GitignoreAncestry::default();
++        for (end, _) in relative.match_indices('/') {
++            above = above.child(self.matched_path(&relative[..end], true));
++            if above.ignored {
++                return Some(true);
++            }
++        }
++        above.decide(self.matched_path(relative, is_dir))
++    }
++
++    fn matched_path(&self, relative: &str, is_dir: bool) -> Option<bool> {
++        let verdict = |matcher: &ignore::gitignore::Gitignore, path: &str| match matcher
++            .matched(path, is_dir)
++        {
+             ignore::Match::None => None,
+             ignore::Match::Ignore(_) => Some(true),
+             ignore::Match::Whitelist(_) => Some(false),
++        };
++        let mut result = self
++            .matcher
++            .as_ref()
++            .and_then(|matcher| verdict(matcher, relative));
++        for (end, _) in relative.match_indices('/') {
++            let directory = &relative[..end];
++            if !self.nested.read().unwrap().contains_key(directory) {
++                let path = self.root.join(directory).join(".gitignore");
++                // Git does not follow symbolic links when reading .gitignore.
++                let matcher = fs::symlink_metadata(&path)
++                    .ok()
++                    .filter(|metadata| metadata.is_file())
++                    .and_then(|_| read_ignore_file(&path))
++                    .and_then(|text| ignore_matcher([text]));
++                self.nested
++                    .write()
++                    .unwrap()
++                    .entry(directory.to_string())
++                    .or_insert(matcher);
++            }
++            if let Some(Some(matcher)) = self.nested.read().unwrap().get(directory) {
++                result = verdict(matcher, &relative[end + 1..]).or(result);
++            }
+         }
++        result
+     }
+ }
+
+@@ -1666,9 +1833,9 @@ mod tests {
+         fs::remove_dir_all(&project).ok();
+     }
+
+-    /// #1063 (a): a `.gitignore`d dir named in `include` is force-indexed.
++    /// Git ignore wins even when the directory is named in include.
+     #[test]
+-    fn scan_include_forces_gitignored_dir_into_index() {
++    fn scan_include_does_not_restore_gitignored_dir() {
+         let project = unique_project("include_dir");
+         touch(&project, ".gitignore", "Tools/\n");
+         touch(&project, "src/app.ts", "export const a = 1;");
+@@ -1680,8 +1847,8 @@ mod tests {
+         };
+         let files = scan_project(&project, &options).expect("scan project");
+         assert!(
+-            files.contains(&"Tools/helper.ts".to_string()),
+-            "gitignored Tools/ in include must be indexed: {files:?}"
++            !files.contains(&"Tools/helper.ts".to_string()),
++            "gitignored Tools/ stays excluded despite include: {files:?}"
+         );
+         assert!(files.contains(&"src/app.ts".to_string()));
+         fs::remove_dir_all(&project).ok();
+@@ -1729,11 +1896,9 @@ mod tests {
+         fs::remove_dir_all(&project).ok();
+     }
+
+-    /// #1063 (d): an `include` naming a SINGLE FILE (or nested `**` glob) under a
+-    /// gitignored ANCESTOR is indexed — the ancestor dir is descended even though
+-    /// the ordered model would prune it, while non-included siblings stay pruned.
++    /// Neither file nor glob includes descend through a Git-ignored ancestor.
+     #[test]
+-    fn scan_include_reaches_file_under_gitignored_ancestor() {
++    fn scan_include_does_not_descend_through_gitignored_ancestor() {
+         let project = unique_project("include_ancestor");
+         touch(&project, ".gitignore", "Local/\n");
+         touch(&project, "Local/ts/wanted.ts", "export const w = 1;");
+@@ -1746,8 +1911,8 @@ mod tests {
+         };
+         let files = scan_project(&project, &options).expect("scan project");
+         assert!(
+-            files.contains(&"Local/ts/wanted.ts".to_string()),
+-            "a file include under a gitignored ancestor must be indexed: {files:?}"
++            !files.contains(&"Local/ts/wanted.ts".to_string()),
++            "a file include cannot override a Git-ignored ancestor: {files:?}"
+         );
+         assert!(
+             !files.contains(&"Local/ts/other.ts".to_string())
+@@ -1761,9 +1926,9 @@ mod tests {
+         };
+         let files = scan_project(&project, &glob).expect("scan project");
+         assert!(
+-            files.contains(&"Local/ts/wanted.ts".to_string())
+-                && files.contains(&"Local/ts/other.ts".to_string()),
+-            "a nested ** include pulls in the whole subdir: {files:?}"
++            !files.contains(&"Local/ts/wanted.ts".to_string())
++                && !files.contains(&"Local/ts/other.ts".to_string()),
++            "a nested ** include cannot override Git ignore: {files:?}"
+         );
+         assert!(
+             !files.contains(&"Local/skip.ts".to_string()),
+diff --git a/crates/codegraph-extract/tests/scan_membership.rs b/crates/codegraph-extract/tests/scan_membership.rs
+index 93807ec..09bf6ae 100644
+--- a/crates/codegraph-extract/tests/scan_membership.rs
++++ b/crates/codegraph-extract/tests/scan_membership.rs
+@@ -127,8 +127,8 @@ fn directories_missing_paths_and_symlinks() {
+     };
+     assert_eq!(
+         scan_membership(&root, &include, "gen", true),
+-        Membership::Admitted,
+-        "an include below an ignored directory makes the walk descend"
++        Membership::Rejected,
++        "an include cannot force descent through a Git-ignored directory"
+     );
+     assert_eq!(
+         scan_membership(&root, &default, "src/missing.ts", false),
 diff --git a/crates/codegraph-store/src/index_lease.rs b/crates/codegraph-store/src/index_lease.rs
 index 6a5c5e3..3c22d97 100644
 --- a/crates/codegraph-store/src/index_lease.rs
@@ -288,3 +724,1115 @@ index 7cd86b5..125ef36 100644
      #[test]
      fn successful_rebuild_publishes_readable_current_after_every_finalization_step() {
          let project = TempProject::new("happy");
+diff --git a/crates/codegraph-watch/src/git_pending.rs b/crates/codegraph-watch/src/git_pending.rs
+index ef84083..cbc6299 100644
+--- a/crates/codegraph-watch/src/git_pending.rs
++++ b/crates/codegraph-watch/src/git_pending.rs
+@@ -40,7 +40,9 @@ use anyhow::Result;
+ use codegraph_core::node_id::hash_content;
+ use codegraph_core::{IndexPaths, source_file::is_source_file, source_file::read_source_file};
+ use codegraph_extract::ExtractOptions;
+-use codegraph_extract::engine::{Membership, scan_membership, scan_project};
++use codegraph_extract::engine::{
++    Membership, RootGitignore, scan_membership_with_gitignore, scan_project,
++};
+ use codegraph_store::{CURRENT_EXTRACTION_VERSION, Store};
+ use serde::{Deserialize, Serialize};
+
+@@ -78,10 +80,27 @@ struct Record {
+ /// about this one.
+ pub fn scope_fingerprint(root: &Path, options: &ExtractOptions) -> String {
+     let gitignore = fs::read(root.join(".gitignore")).unwrap_or_default();
++    let git_root = codegraph_extract::engine::git_ignore_root(root);
+     let repository_exclude =
+-        codegraph_extract::engine::read_repository_exclude(root).unwrap_or_default();
++        codegraph_extract::engine::read_repository_exclude(&git_root).unwrap_or_default();
++    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
++    let ancestor_ignores = canonical_root
++        .ancestors()
++        .skip(1)
++        .take_while(|ancestor| ancestor.starts_with(&git_root))
++        .map(|ancestor| {
++            let path = ancestor.join(".gitignore");
++            let text = fs::read_to_string(&path).unwrap_or_default();
++            (path, hash_content(&text))
++        })
++        .collect::<Vec<_>>();
+     let reserved =
+         IndexPaths::reserved_index_roots(root, std::env::var("CODEGRAPH_DIR").ok().as_deref());
++    let global_excludes = codegraph_extract::engine::global_excludes_file(root);
++    let global_contents = global_excludes
++        .as_ref()
++        .and_then(|path| fs::read_to_string(path).ok())
++        .unwrap_or_default();
+     let identity = serde_json::json!({
+         "ignore_dirs": options.ignore_dirs,
+         "ignore_paths": options.ignore_paths,
+@@ -94,12 +113,16 @@ pub fn scope_fingerprint(root: &Path, options: &ExtractOptions) -> String {
+             .map(|(extension, language)| (extension.to_string(), format!("{language:?}")))
+             .collect::<Vec<_>>(),
+         "gitignore": hash_content(&String::from_utf8_lossy(&gitignore)),
++        "ancestor_ignores": ancestor_ignores,
+         "repository_exclude": hash_content(&repository_exclude),
++        "global_excludes": global_excludes,
++        "global_exclude_contents": hash_content(&global_contents),
+         "reserved": reserved
+             .iter()
+             .map(|path| path.to_string_lossy().into_owned())
+             .collect::<Vec<_>>(),
+         "extraction_version": CURRENT_EXTRACTION_VERSION,
++        "source_policy_version": codegraph_extract::engine::PROJECT_SOURCE_POLICY_VERSION,
+         "version": env!("CARGO_PKG_VERSION"),
+     });
+     hash_content(&identity.to_string())
+@@ -377,7 +400,12 @@ fn index_flags(root: &Path, repo: &Repo) -> Option<IndexFlags> {
+ /// Whether git ignores a path the scan would keep, or one that may hold a
+ /// Shopify theme marker (which counts though ignored): a working-tree change
+ /// there is invisible to `git status`. `None` when git fails.
+-fn ignores_scanned_path(root: &Path, repo: &Repo, options: &ExtractOptions) -> Option<bool> {
++fn ignores_scanned_path(
++    root: &Path,
++    repo: &Repo,
++    options: &ExtractOptions,
++    gitignore: &RootGitignore,
++) -> Option<bool> {
+     let out = git(
+         root,
+         &[
+@@ -396,16 +424,25 @@ fn ignores_scanned_path(root: &Path, repo: &Repo, options: &ExtractOptions) -> O
+         let Some(relative) = repo.rebase(&entry) else {
+             continue;
+         };
+-        // An attributes file applies whether or not git ignores it, and so
+-        // does a theme marker (W4-LIQ-01).
+-        if Path::new(&relative).file_name() == Some(std::ffi::OsStr::new(".gitattributes"))
++        // A .gitignore can affect scanned files even if Git hides the control
++        // file itself, but not when its entire directory is outside the scan.
++        let ignore_control = relative.rsplit('/').next() == Some(".gitignore")
++            && relative.rsplit_once('/').is_none_or(|(parent, _)| {
++                scan_membership_with_gitignore(root, options, parent, true, gitignore)
++                    != Membership::Rejected
++            });
++        if ignore_control
++            || matches!(
++                relative.rsplit('/').next(),
++                Some(".gitattributes" | "pyvenv.cfg")
++            )
+             || crate::shopify_themes::may_hide_a_marker(root, &relative)
+         {
+             return Some(true);
+         }
+         let membership = match relative.strip_suffix('/') {
+-            Some(dir) => scan_membership(root, options, dir, true),
+-            None => scan_membership(root, options, &relative, false),
++            Some(dir) => scan_membership_with_gitignore(root, options, dir, true, gitignore),
++            None => scan_membership_with_gitignore(root, options, &relative, false, gitignore),
+         };
+         if membership != Membership::Rejected {
+             return Some(true);
+@@ -569,17 +606,18 @@ pub(crate) fn git_fast_pending(
+     if status.iter().any(|path| path.ends_with('/')) {
+         return Ok(None);
+     }
+-    if ignores_scanned_path(root, &repo, options) != Some(false) {
++    let gitignore = RootGitignore::load(root);
++    if ignores_scanned_path(root, &repo, options, &gitignore) != Some(false) {
+         return Ok(None);
+     }
+
+     let mut candidates = status;
+     candidates.extend(committed);
+     candidates.extend(record.dirty);
+-    if candidates
+-        .iter()
+-        .any(|path| codegraph_extract::embedded::shopify::is_shopify_theme_marker(path))
+-        || crate::shopify_themes::a_recorded_theme_lost_its_marker(store, root)?
++    if candidates.iter().any(|path| {
++        codegraph_extract::embedded::shopify::is_shopify_theme_marker(path)
++            || matches!(path.rsplit('/').next(), Some(".gitignore" | "pyvenv.cfg"))
++    }) || crate::shopify_themes::a_recorded_theme_lost_its_marker(store, root)?
+     {
+         return Ok(None);
+     }
+@@ -591,7 +629,8 @@ pub(crate) fn git_fast_pending(
+         {
+             return Ok(None);
+         }
+-        let membership = scan_membership(root, options, &relative, false);
++        let membership =
++            scan_membership_with_gitignore(root, options, &relative, false, &gitignore);
+         if membership == Membership::Unknown {
+             return Ok(None);
+         }
+diff --git a/crates/codegraph-watch/src/policy.rs b/crates/codegraph-watch/src/policy.rs
+index f1e65b1..c2bfe38 100644
+--- a/crates/codegraph-watch/src/policy.rs
++++ b/crates/codegraph-watch/src/policy.rs
+@@ -166,6 +166,15 @@ impl WatchPolicy {
+         !self.is_always_ignored(relative) && !self.is_ignored(relative, true)
+     }
+
++    /// Watch an environment root only for removal of its scope marker, without
++    /// descending into its dependencies or spending a watch on each subdirectory.
++    pub fn watches_for_environment_marker(&self, relative: &str) -> bool {
++        let parent = relative.rsplit_once('/').map_or("", |(parent, _)| parent);
++        !self.is_always_ignored(relative)
++            && self.should_watch_dir(parent)
++            && self.root.join(relative).join("pyvenv.cfg").is_file()
++    }
++
+     fn is_always_ignored(&self, relative: &str) -> bool {
+         // Same always-ignore rule as the upstream watcher for .git and every
+         // CodeGraph data dir variant (`watcher.ts:427-436`).
+@@ -180,7 +189,9 @@ impl WatchPolicy {
+         // 1. Structural prune. `scan_dir` `continue`s on a configured ignore dir
+         //    before any pattern set or include runs, so neither a `.gitignore`
+         //    negation nor `include` can resurface one here either.
+-        if self.matches_structural(relative, is_dir) {
++        if self.matches_structural(relative, is_dir)
++            || self.gitignore.verdict(relative, is_dir) == Some(true)
++        {
+             return true;
+         }
+         // 2. The negotiable last-match-wins stream, evaluated for EVERY path —
+@@ -211,6 +222,18 @@ impl WatchPolicy {
+     }
+
+     fn matches_structural(&self, relative: &str, is_dir: bool) -> bool {
++        let directories = relative
++            .match_indices('/')
++            .map(|(end, _)| &relative[..end])
++            .chain(is_dir.then_some(relative));
++        for directory in directories {
++            if codegraph_extract::engine::is_project_dependency_dir(
++                &self.root.join(directory),
++                directory,
++            ) {
++                return true;
++            }
++        }
+         self.structural_ignores.iter().any(|pattern| {
+             if pattern == "build/" {
+                 build_segment_is_output(relative, is_dir)
+@@ -285,7 +308,7 @@ fn include_file_matches(relative: &str, pattern: &str) -> bool {
+ }
+
+ /// Whether an include `pattern` matches, or is an ancestor of, the DIRECTORY
+-/// `relative` — so a gitignored ancestor of an included path is still watched
++/// `relative` — so a config-excluded ancestor can still be watched
+ /// (watcher side, mirroring the engine's `include_touches_dir`). A bare-name
+ /// pattern matches at any depth, so it touches every dir.
+ fn include_touches_dir(relative: &str, pattern: &str) -> bool {
+@@ -819,10 +842,8 @@ mod tests {
+     }
+
+     #[test]
+-    fn with_config_include_watches_gitignored_path_but_not_builtin_skip() {
+-        // #1063: an included gitignored dir is watched and its files handled,
+-        // while a built-in skip named in include stays pruned and an explicit
+-        // exclude still wins.
++    fn with_config_include_cannot_restore_gitignored_or_builtin_skips() {
++        // Includes cannot restore Git-ignored directories or structural skips.
+         let dir = crate::sync::tests::TestDir::new("watch-policy-include");
+         fs::write(dir.path().join(".gitignore"), "Tools/\nLocal/\n").unwrap();
+         let indexing = codegraph_core::config::IndexingConfig::default();
+@@ -834,14 +855,11 @@ mod tests {
+             &[],
+         );
+
+-        // An included gitignored dir (and a file under it) is now watched/handled.
+-        assert!(policy.should_watch_dir("Tools"));
+-        assert!(policy.should_handle_file("Tools/helper.ts"));
+-        // A file include under a gitignored ancestor: the ancestor is watched and
+-        // the file handled, but a non-included sibling stays ignored.
+-        assert!(policy.should_watch_dir("Local"));
+-        assert!(policy.should_watch_dir("Local/ts"));
+-        assert!(policy.should_handle_file("Local/ts/app.ts"));
++        assert!(!policy.should_watch_dir("Tools"));
++        assert!(!policy.should_handle_file("Tools/helper.ts"));
++        assert!(!policy.should_watch_dir("Local"));
++        assert!(!policy.should_watch_dir("Local/ts"));
++        assert!(!policy.should_handle_file("Local/ts/app.ts"));
+         assert!(!policy.should_handle_file("Local/ts/other.ts"));
+         // A built-in skip is NEVER re-watched, even if named in include.
+         let builtin = WatchPolicy::with_config(
+diff --git a/crates/codegraph-watch/src/sync.rs b/crates/codegraph-watch/src/sync.rs
+index a24d197..5f1db82 100644
+--- a/crates/codegraph-watch/src/sync.rs
++++ b/crates/codegraph-watch/src/sync.rs
+@@ -8520,12 +8520,8 @@ pub(crate) mod tests {
+     }
+
+     #[test]
+-    fn sync_project_once_indexes_gitignored_dir_named_in_include() {
+-        // #1063: a gitignored first-party dir named in `[indexing] include` is
+-        // indexed on a full `codegraph sync`. The config is THIS project's own
+-        // current-root `config.toml`, loaded per operation, so the assertion is
+-        // unconditional — no process-global singleton can hold another project's
+-        // settings.
++    fn sync_project_once_keeps_gitignored_dir_excluded_despite_include() {
++        // Git ignores are final even with an explicit include.
+         let dir = TestDir::new("watch-once-include");
+         fs::write(dir.path().join(".gitignore"), "Tools/\n").unwrap();
+         write_project_config(
+@@ -8547,25 +8543,24 @@ pub(crate) mod tests {
+
+         let outcome = sync_project_once(dir.path()).unwrap();
+         assert!(
+-            outcome
++            !outcome
+                 .changed_paths
+                 .contains(&"Tools/helper.ts".to_string())
+         );
+         let store = Store::open(&default_db_path(dir.path()).unwrap()).unwrap();
+         assert!(
+-            store.file_by_path("Tools/helper.ts").unwrap().is_some(),
+-            "gitignored Tools/ named in include must be indexed on sync"
++            store.file_by_path("Tools/helper.ts").unwrap().is_none(),
++            "include must not restore Git-ignored source"
+         );
+     }
+
+     /// Two projects synced by ONE process use their OWN current-root configs:
+-    /// only the project whose config names `Tools/` indexes its gitignored dir.
++    /// only the project whose include restores its ignore_paths indexes Tools/.
+     #[test]
+     fn two_projects_in_one_process_use_their_own_configs() {
+         let alpha = TestDir::new("watch-scope-alpha");
+         let beta = TestDir::new("watch-scope-beta");
+         for project in [alpha.path(), beta.path()] {
+-            fs::write(project.join(".gitignore"), "Tools/\n").unwrap();
+             fs::create_dir_all(project.join("Tools")).unwrap();
+             fs::write(
+                 project.join("Tools/helper.ts"),
+@@ -8575,9 +8570,12 @@ pub(crate) mod tests {
+         }
+         write_project_config(
+             alpha.path(),
+-            "[app]\nname = \"alpha\"\n\n[indexing]\ninclude = [\"Tools/\"]\n",
++            "[app]\nname = \"alpha\"\n\n[indexing]\nignore_paths = [\"Tools/\"]\ninclude = [\"Tools/\"]\n",
++        );
++        write_project_config(
++            beta.path(),
++            "[app]\nname = \"beta\"\n[indexing]\nignore_paths = [\"Tools/\"]\n",
+         );
+-        write_project_config(beta.path(), "[app]\nname = \"beta\"\n");
+
+         let alpha_outcome = sync_project_once(alpha.path()).unwrap();
+         let beta_outcome = sync_project_once(beta.path()).unwrap();
+@@ -8630,10 +8628,8 @@ pub(crate) mod tests {
+     }
+
+     #[test]
+-    fn sync_changed_paths_reloads_include_for_gitignored_file() {
+-        // #1063 plus hot reload: each incremental sync reloads the project's
+-        // current config, so adding an include rule makes a previously ignored
+-        // gitignored file eligible without restarting the watcher.
++    fn sync_changed_paths_include_does_not_restore_gitignored_file() {
++        // Reloading include cannot override the current Git ignore scope.
+         let dir = TestDir::new("watch-incr-include");
+         fs::write(dir.path().join(".gitignore"), "Tools/\n").unwrap();
+         fs::create_dir_all(dir.path().join("Tools")).unwrap();
+@@ -8653,14 +8649,13 @@ pub(crate) mod tests {
+             dir.path(),
+             "[app]\nname = \"p\"\n\n[indexing]\ninclude = [\"Tools/\"]\n",
+         );
+-        // With the newly loaded include: the same file is handled and reindexed.
+         let included = sync_changed_paths(dir.path(), &db, ["Tools/helper.ts"]).unwrap();
+-        assert_eq!(included.files_reindexed, 1);
+-        assert!(
+-            included
+-                .changed_paths
+-                .contains(&"Tools/helper.ts".to_string())
+-        );
++        assert_eq!(included.files_reindexed, 0);
++        assert!(included.changed_paths.is_empty());
++        // Git negation remains the explicit way to restore a path.
++        fs::write(dir.path().join(".gitignore"), "Tools/\n!Tools/\n").unwrap();
++        let restored = sync_changed_paths(dir.path(), &db, ["Tools/helper.ts"]).unwrap();
++        assert_eq!(restored.files_reindexed, 1);
+     }
+
+     #[test]
+diff --git a/crates/codegraph-watch/src/watcher.rs b/crates/codegraph-watch/src/watcher.rs
+index abea6bf..cd9e366 100644
+--- a/crates/codegraph-watch/src/watcher.rs
++++ b/crates/codegraph-watch/src/watcher.rs
+@@ -94,11 +94,12 @@ struct ControlChanges {
+     /// The root `.gitignore` or the repository's `.git/info/exclude`: the two
+     /// files [`RootGitignore`](codegraph_extract::RootGitignore) reads.
+     root_gitignore: bool,
++    environment: bool,
+ }
+
+ impl ControlChanges {
+     fn any(self) -> bool {
+-        self.config_toml || self.codegraph_json || self.root_gitignore
++        self.config_toml || self.codegraph_json || self.root_gitignore || self.environment
+     }
+ }
+
+@@ -106,7 +107,6 @@ impl ControlChanges {
+ struct ControlFiles {
+     config_toml: String,
+     codegraph_json: String,
+-    root_gitignore: String,
+     repository_exclude: &'static str,
+ }
+
+@@ -115,7 +115,6 @@ impl ControlFiles {
+         Self {
+             config_toml: relative_path(project_root, &paths.config_toml()),
+             codegraph_json: relative_path(project_root, &paths.extension_config()),
+-            root_gitignore: ".gitignore".to_string(),
+             repository_exclude: codegraph_extract::engine::REPOSITORY_EXCLUDE,
+         }
+     }
+@@ -127,9 +126,14 @@ impl ControlFiles {
+         } else if relative == self.codegraph_json {
+             changes.codegraph_json = true;
+             true
+-        } else if relative == self.root_gitignore || relative == self.repository_exclude {
++        } else if relative.rsplit('/').next() == Some(".gitignore")
++            || relative == self.repository_exclude
++        {
+             changes.root_gitignore = true;
+             true
++        } else if relative.rsplit('/').next() == Some("pyvenv.cfg") {
++            changes.environment = true;
++            true
+         } else {
+             false
+         }
+@@ -177,7 +181,7 @@ fn reload_runtime_scope(
+     changes: ControlChanges,
+ ) -> (RuntimeWatchScope, bool, Option<String>) {
+     let mut next = previous.clone();
+-    let mut applied = changes.root_gitignore;
++    let mut applied = changes.root_gitignore || changes.environment;
+     let mut error = None;
+
+     if changes.config_toml {
+@@ -374,7 +378,9 @@ fn collect_watch_tree(root: &Path, policy: &WatchPolicy) -> (Vec<PathBuf>, bool)
+                 // it, for a Shopify theme marker, which counts wherever it is
+                 // (W4-LIQ-01).
+                 Some(relative) if !policy.should_watch_dir(&relative) => {
+-                    if policy.watches_for_theme_markers(&relative) {
++                    if policy.watches_for_theme_markers(&relative)
++                        || policy.watches_for_environment_marker(&relative)
++                    {
+                         dirs.push(path);
+                     }
+                     continue;
+@@ -2486,11 +2492,10 @@ mod tests {
+         // full-project sync — the only pass that discovers every absent tracked
+         // descendant — instead of an incremental path-scoped sync.
+         let dir = crate::sync::tests::TestDir::new("watch-deleted-dir");
+-        fs::write(dir.path().join(".gitignore"), "Tools/\n").unwrap();
+         let index_paths = IndexPaths::resolve(dir.path(), None).unwrap();
+         fs::write(
+             index_paths.config_toml(),
+-            "[app]\nname = \"watch-deleted-dir\"\n\n[indexing]\ninclude = [\"Tools/\"]\n",
++            "[app]\nname = \"watch-deleted-dir\"\n\n[indexing]\nignore_paths = [\"Tools/\"]\ninclude = [\"Tools/\"]\n",
+         )
+         .unwrap();
+         fs::create_dir_all(dir.path().join("Tools/feature")).unwrap();
+@@ -2809,6 +2814,130 @@ mod tests {
+     /// How long a test waits for a full reconcile to report.
+     const FULL_SYNC_WAIT: Duration = Duration::from_secs(10);
+
++    #[test]
++    fn environment_marker_reconciles_stale_files_and_readmits_sources() {
++        let _env = crate::test_env::env_guard();
++        let dir = crate::sync::tests::TestDir::new("watch-environment-marker");
++        fs::create_dir_all(dir.path().join("results/rerank-env/lib")).unwrap();
++        fs::write(
++            dir.path().join("results/rerank-env/lib/package.ts"),
++            "export function dependency() { return 1; }\n",
++        )
++        .unwrap();
++        let paths = write_current_config(
++            dir.path(),
++            "[app]\nname = \"environment-marker\"\n[indexing]\nignore_dirs = []\ninclude = [\"**\"]\n",
++        );
++        assert_eq!(
++            crate::sync::sync_project_once(dir.path())
++                .unwrap()
++                .files_reindexed,
++            1
++        );
++        let (outcome_tx, outcome_rx) = mpsc::channel();
++        let mut options = live_project_options(dir.path());
++        options.debounce = Duration::from_secs(30);
++        options.inert_for_tests = true;
++        options.on_sync_complete = Some(Arc::new(move |outcome| {
++            outcome_tx.send(outcome).unwrap();
++        }));
++        let watcher = ProjectWatcher::start(dir.path(), options).unwrap().unwrap();
++        let marker = "results/rerank-env/pyvenv.cfg";
++        fs::write(dir.path().join(marker), "home = python\n").unwrap();
++        watcher.ingest_event_for_tests(marker);
++        watcher.flush_for_tests();
++        let removed = outcome_rx
++            .recv_timeout(FULL_SYNC_WAIT)
++            .expect("environment full sync");
++        assert_eq!(removed.files_removed, 1);
++        assert_eq!(removed.trigger_paths, vec![marker.to_string()]);
++        let policy = WatchPolicy::with_config(dir.path(), &[], &[], &["**".into()], &[]);
++        let watched = collect_watch_dirs(dir.path(), &policy);
++        assert!(watched.contains(&dir.path().join("results/rerank-env")));
++        assert!(!watched.contains(&dir.path().join("results/rerank-env/lib")));
++        let incremental = crate::sync::sync_changed_paths(
++            dir.path(),
++            paths.current_db(),
++            ["results/rerank-env/lib/package.ts"],
++        )
++        .unwrap();
++        assert_eq!(incremental.files_reindexed, 0);
++        assert!(
++            codegraph_store::Store::open(&paths.current_db())
++                .unwrap()
++                .file_by_path("results/rerank-env/lib/package.ts")
++                .unwrap()
++                .is_none()
++        );
++
++        fs::remove_file(dir.path().join(marker)).unwrap();
++        watcher.ingest_event_for_tests(marker);
++        watcher.flush_for_tests();
++        let restored = outcome_rx
++            .recv_timeout(FULL_SYNC_WAIT)
++            .expect("environment removal full sync");
++        assert_eq!(restored.files_reindexed, 1);
++        assert!(
++            codegraph_store::Store::open(&paths.current_db())
++                .unwrap()
++                .file_by_path("results/rerank-env/lib/package.ts")
++                .unwrap()
++                .is_some()
++        );
++        watcher.stop();
++    }
++
++    #[test]
++    fn nested_gitignore_reload_reconciles_stale_files_and_readmits_sources() {
++        let _env = crate::test_env::env_guard();
++        let dir = crate::sync::tests::TestDir::new("watch-nested-ignore");
++        fs::create_dir_all(dir.path().join("src")).unwrap();
++        fs::write(dir.path().join("src/app.ts"), "export const app = 1;\n").unwrap();
++        let paths = write_current_config(
++            dir.path(),
++            "[app]\nname = \"nested-ignore\"\n[indexing]\ninclude = [\"**\"]\n",
++        );
++        assert_eq!(
++            crate::sync::sync_project_once(dir.path())
++                .unwrap()
++                .files_reindexed,
++            1
++        );
++        let (outcome_tx, outcome_rx) = mpsc::channel();
++        let mut options = live_project_options(dir.path());
++        options.debounce = Duration::from_secs(30);
++        options.inert_for_tests = true;
++        options.on_sync_complete = Some(Arc::new(move |outcome| {
++            outcome_tx.send(outcome).unwrap();
++        }));
++        let watcher = ProjectWatcher::start(dir.path(), options).unwrap().unwrap();
++        fs::write(dir.path().join("src/.gitignore"), "app.ts\n").unwrap();
++        watcher.ingest_event_for_tests("src/.gitignore");
++        watcher.flush_for_tests();
++        assert_eq!(
++            outcome_rx
++                .recv_timeout(FULL_SYNC_WAIT)
++                .unwrap()
++                .files_removed,
++            1
++        );
++        let incremental =
++            crate::sync::sync_changed_paths(dir.path(), paths.current_db(), ["src/app.ts"])
++                .unwrap();
++        assert_eq!(incremental.files_reindexed, 0);
++        fs::write(dir.path().join("src/.gitignore"), "app.ts\n!app.ts\n").unwrap();
++        watcher.ingest_event_for_tests("src/.gitignore");
++        watcher.flush_for_tests();
++        assert_eq!(
++            outcome_rx
++                .recv_timeout(FULL_SYNC_WAIT)
++                .unwrap()
++                .files_reindexed,
++            1
++        );
++        watcher.stop();
++    }
++
+     #[test]
+     fn root_gitignore_reload_reconciles_and_readmits_sources() {
+         let _env = crate::test_env::env_guard();
+diff --git a/crates/codegraph-watch/tests/git_pending_fast_path.rs b/crates/codegraph-watch/tests/git_pending_fast_path.rs
+index 30b66a7..c1f0b89 100644
+--- a/crates/codegraph-watch/tests/git_pending_fast_path.rs
++++ b/crates/codegraph-watch/tests/git_pending_fast_path.rs
+@@ -583,7 +583,7 @@ fn nested_repositories_submodules_and_hidden_changes_decline() {
+ }
+
+ #[test]
+-fn an_ignored_file_the_scan_includes_declines() {
++fn an_include_cannot_restore_a_gitignored_file_to_pending_changes() {
+     let _hooks = hooks_guard();
+     if !git_available() {
+         return;
+@@ -601,11 +601,7 @@ fn an_ignored_file_the_scan_includes_declines() {
+     );
+     repo.sync();
+     repo.write("gen/keep.ts", "export const k = 2;\n");
+-    assert_eq!(
+-        repo.assert_declines("git ignores a file the scan includes")
+-            .modified,
+-        paths(&["gen/keep.ts"])
+-    );
++    assert!(repo.assert_fast("Git ignore wins over include").is_empty());
+ }
+
+ #[test]
+diff --git a/crates/codegraph-watch/tests/include_scan_watch_parity.rs b/crates/codegraph-watch/tests/include_scan_watch_parity.rs
+index 720852b..457ab2c 100644
+--- a/crates/codegraph-watch/tests/include_scan_watch_parity.rs
++++ b/crates/codegraph-watch/tests/include_scan_watch_parity.rs
+@@ -33,6 +33,470 @@ fn touch(root: &Path, relative: &str, contents: &str) {
+     fs::write(&path, contents).expect("write file");
+ }
+
++#[test]
++fn project_dependencies_are_pruned_with_custom_config_and_includes() {
++    use codegraph_extract::engine::{Membership, scan_membership};
++
++    let project = unique_project("project_dependencies");
++    let blocked = [
++        "nested/.venv-mps/lib/python3.13/pkg.py",
++        "nested/.download-venv/include/dependency.h",
++        "results/rerank-env/lib/package.py",
++        "nested/site-packages/package.py",
++        "nested/dist-packages/package.py",
++        "nested/node_modules/package.ts",
++        "nested/vendor/package.go",
++        "nested/target/generated.rs",
++        "nested/build/generated.ts",
++        "nested/dist/bundle.ts",
++        "nested/venv/package.py",
++    ];
++    let admitted = [
++        "src/app.ts",
++        "env/settings.py",
++        "lib/code.py",
++        "addons/plugin.ts",
++        "src/main/java/org/build/Source.java",
++    ];
++    for relative in blocked.into_iter().chain(admitted) {
++        touch(&project, relative, "// source\n");
++    }
++    for environment in ["nested/.download-venv", "results/rerank-env"] {
++        touch(
++            &project,
++            &format!("{environment}/pyvenv.cfg"),
++            "home = python\n",
++        );
++    }
++    let options = ExtractOptions {
++        ignore_dirs: vec!["custom-ignore".into()],
++        include: vec!["**".into()],
++        ..ExtractOptions::default()
++    };
++    let scanned = scan_project(&project, &options).unwrap();
++    let policy = WatchPolicy::with_config(
++        &project,
++        &options.ignore_dirs,
++        &options.ignore_paths,
++        &options.include,
++        &[],
++    );
++    for (files, expected) in [(&blocked[..], false), (&admitted[..], true)] {
++        for relative in files {
++            assert_eq!(
++                scanned.iter().any(|file| file == relative),
++                expected,
++                "scan {relative}"
++            );
++            assert_eq!(
++                policy.should_handle_file(relative),
++                expected,
++                "watch {relative}"
++            );
++            assert_eq!(
++                scan_membership(&project, &options, relative, false),
++                if expected {
++                    Membership::Admitted
++                } else {
++                    Membership::Rejected
++                },
++                "membership {relative}"
++            );
++        }
++    }
++    assert!(!policy.should_watch_dir("results/rerank-env/lib"));
++    assert!(policy.watches_for_environment_marker("results/rerank-env"));
++    fs::remove_dir_all(project).unwrap();
++}
++
++#[cfg(unix)]
++#[test]
++fn renamed_environment_symlink_is_not_scanned() {
++    let project = unique_project("linked_environment");
++    touch(&project, "environment/pyvenv.cfg", "home = python\n");
++    touch(
++        &project,
++        "environment/include/dependency.h",
++        "struct Dependency {};\n",
++    );
++    std::os::unix::fs::symlink(project.join("environment"), project.join("alias")).unwrap();
++    assert!(
++        scan_project(&project, &ExtractOptions::default())
++            .unwrap()
++            .is_empty()
++    );
++    assert!(!WatchPolicy::new(&project).should_handle_file("alias/include/dependency.h"));
++    fs::remove_dir_all(project).unwrap();
++}
++
++#[test]
++fn nested_gitignore_negations_and_includes_follow_git() {
++    let project = unique_project("nested_gitignore");
++    let git = |args: &[&str]| {
++        std::process::Command::new("git")
++            .arg("-C")
++            .arg(&project)
++            .args(args)
++            .output()
++            .unwrap()
++    };
++    assert!(git(&["init", "-q"]).status.success());
++    touch(
++        &project,
++        ".gitignore",
++        "*.generated.ts\n!src/root-keep.generated.ts\n/ignored/\n",
++    );
++    touch(
++        &project,
++        "src/.gitignore",
++        "/private.ts\n*.local.ts\n!keep.local.ts\n!nested.generated.ts\n",
++    );
++    touch(&project, "src/deep/.gitignore", "!deep.local.ts\nhidden/\n");
++    touch(&project, "ignored/.gitignore", "!wanted.ts\n");
++    let candidates = [
++        "src/app.ts",
++        "src/root-keep.generated.ts",
++        "src/nested.generated.ts",
++        "src/private.ts",
++        "src/keep.local.ts",
++        "src/drop.local.ts",
++        "src/deep/deep.local.ts",
++        "src/deep/other.local.ts",
++        "src/deep/private.ts",
++        "src/deep/hidden/file.ts",
++        "ignored/wanted.ts",
++        "other.generated.ts",
++    ];
++    for path in candidates {
++        touch(&project, path, "export const value = 1;\n");
++    }
++    let options = ExtractOptions {
++        include: vec!["**".into()],
++        ..ExtractOptions::default()
++    };
++    let scanned = scan_project(&project, &options).unwrap();
++    let policy = WatchPolicy::with_config(
++        &project,
++        &options.ignore_dirs,
++        &options.ignore_paths,
++        &options.include,
++        &[],
++    );
++    for path in candidates {
++        let admitted = !git(&["check-ignore", "--no-index", "-q", path])
++            .status
++            .success();
++        assert_eq!(
++            scanned.iter().any(|item| item == path),
++            admitted,
++            "scan {path}"
++        );
++        assert_eq!(policy.should_handle_file(path), admitted, "watch {path}");
++    }
++    fs::remove_dir_all(project).unwrap();
++}
++
++#[test]
++fn subproject_inherits_ancestor_rules_and_worktree_anchored_global_patterns() {
++    let repository = unique_project("subproject_ignores");
++    let project = repository.join("packages/app");
++    fs::create_dir_all(&project).unwrap();
++    let git = |args: &[&str]| {
++        std::process::Command::new("git")
++            .arg("-C")
++            .arg(&repository)
++            .args(args)
++            .output()
++            .unwrap()
++    };
++    assert!(git(&["init", "-q"]).status.success());
++    touch(
++        &repository,
++        "global-ignore",
++        "/packages/app/global.ts\n/global-only-at-worktree.ts\n",
++    );
++    assert!(
++        git(&["config", "--local", "core.excludesFile", "global-ignore"])
++            .status
++            .success()
++    );
++    touch(
++        &repository,
++        ".gitignore",
++        "/packages/*\n!/packages/app/\n/packages/app/from-root.ts\n/packages/app/root-blocked.ts\n/packages/app/blocked/\n",
++    );
++    touch(&repository, "packages/.gitignore", "app/parent.ts\n");
++    touch(&project, ".gitignore", "!from-root.ts\n!parent.ts\n");
++    touch(&project, "nested/.gitignore", "hidden.ts\n");
++    touch(&project, "blocked/.gitignore", "!wanted.ts\n");
++    let candidates = [
++        "global.ts",
++        "global-only-at-worktree.ts",
++        "from-root.ts",
++        "parent.ts",
++        "root-blocked.ts",
++        "nested/hidden.ts",
++        "nested/visible.ts",
++        "blocked/wanted.ts",
++    ];
++    for path in candidates {
++        touch(&project, path, "export const value = 1;\n");
++    }
++    let options = ExtractOptions {
++        include: vec!["**".into()],
++        ..ExtractOptions::default()
++    };
++    let scanned = scan_project(&project, &options).unwrap();
++    let policy = WatchPolicy::with_config(
++        &project,
++        &options.ignore_dirs,
++        &options.ignore_paths,
++        &options.include,
++        &[],
++    );
++    codegraph_watch::sync_project_once(&project).unwrap();
++    let db = codegraph_core::IndexPaths::resolve(&project, None)
++        .unwrap()
++        .current_db();
++    for path in candidates {
++        let admitted = !git(&[
++            "check-ignore",
++            "--no-index",
++            "-q",
++            &format!("packages/app/{path}"),
++        ])
++        .status
++        .success();
++        assert_eq!(
++            scanned.iter().any(|item| item == path),
++            admitted,
++            "scan {path}"
++        );
++        assert_eq!(policy.should_handle_file(path), admitted, "watch {path}");
++        codegraph_watch::sync_changed_paths(&project, &db, [path]).unwrap();
++        assert_eq!(
++            codegraph_store::Store::open(&db)
++                .unwrap()
++                .file_by_path(path)
++                .unwrap()
++                .is_some(),
++            admitted,
++            "sync {path}"
++        );
++    }
++    let hidden = repository.join("packages/hidden");
++    touch(&hidden, "app.ts", "export const hidden = 1;\n");
++    assert!(scan_project(&hidden, &options).unwrap().is_empty());
++    assert!(!WatchPolicy::new(&hidden).should_handle_file("app.ts"));
++    fs::remove_dir_all(repository).unwrap();
++}
++
++#[test]
++fn ignore_queries_discard_ambient_repository_selection() {
++    const SELECTION: &[&str] = &[
++        "GIT_DIR",
++        "GIT_WORK_TREE",
++        "GIT_COMMON_DIR",
++        "GIT_INDEX_FILE",
++        "GIT_OBJECT_DIRECTORY",
++        "GIT_NAMESPACE",
++        "GIT_PREFIX",
++    ];
++    if let Some(sandbox) = std::env::var_os("CODEGRAPH_TEST_AMBIENT_REPO_SANDBOX") {
++        let repository = PathBuf::from(sandbox).join("repository");
++        let project = repository.join("packages/app");
++        assert_eq!(
++            codegraph_extract::engine::git_ignore_root(&project),
++            repository.canonicalize().unwrap()
++        );
++        assert_eq!(
++            codegraph_extract::engine::global_excludes_file(&project),
++            Some(repository.canonicalize().unwrap().join("global-ignore"))
++        );
++        let options = ExtractOptions::default();
++        assert_eq!(
++            scan_project(&project, &options).unwrap(),
++            vec!["allowed.ts"]
++        );
++        let policy = WatchPolicy::new(&project);
++        assert!(policy.should_handle_file("allowed.ts"));
++        assert!(!policy.should_handle_file("global.ts"));
++        assert!(!policy.should_handle_file("root.ts"));
++        codegraph_watch::sync_project_once(&project).unwrap();
++        let db = codegraph_core::IndexPaths::resolve(&project, None)
++            .unwrap()
++            .current_db();
++        for path in ["allowed.ts", "global.ts", "root.ts"] {
++            codegraph_watch::sync_changed_paths(&project, &db, [path]).unwrap();
++            assert_eq!(
++                codegraph_store::Store::open(&db)
++                    .unwrap()
++                    .file_by_path(path)
++                    .unwrap()
++                    .is_some(),
++                path == "allowed.ts"
++            );
++        }
++        return;
++    }
++    let sandbox = unique_project("ambient_repository");
++    let repository = sandbox.join("repository");
++    let foreign = sandbox.join("foreign");
++    for root in [&repository, &foreign] {
++        fs::create_dir_all(root).unwrap();
++        let mut command = std::process::Command::new("git");
++        command.arg("-C").arg(root).args(["init", "-q"]);
++        for name in SELECTION {
++            command.env_remove(name);
++        }
++        assert!(command.status().unwrap().success());
++        fs::write(
++            root.join(".git/config"),
++            "[core]\nrepositoryformatversion = 0\nexcludesFile = global-ignore\n",
++        )
++        .unwrap();
++    }
++    touch(&repository, "global-ignore", "/packages/app/global.ts\n");
++    touch(&foreign, "global-ignore", "allowed.ts\n");
++    touch(&repository, ".gitignore", "/packages/app/root.ts\n");
++    for path in ["allowed.ts", "global.ts", "root.ts"] {
++        touch(
++            &repository,
++            &format!("packages/app/{path}"),
++            "export const value = 1;\n",
++        );
++    }
++    let status = std::process::Command::new(std::env::current_exe().unwrap())
++        .args([
++            "--exact",
++            "ignore_queries_discard_ambient_repository_selection",
++            "--nocapture",
++        ])
++        .env("CODEGRAPH_TEST_AMBIENT_REPO_SANDBOX", &sandbox)
++        .env("GIT_DIR", foreign.join(".git"))
++        .env("GIT_WORK_TREE", &foreign)
++        .env("GIT_COMMON_DIR", foreign.join(".git"))
++        .env("GIT_INDEX_FILE", foreign.join(".git/index"))
++        .env("GIT_OBJECT_DIRECTORY", foreign.join(".git/objects"))
++        .env("GIT_NAMESPACE", "foreign-namespace")
++        .env("GIT_PREFIX", "foreign-prefix/")
++        .status()
++        .unwrap();
++    fs::remove_dir_all(sandbox).unwrap();
++    assert!(status.success());
++}
++
++#[test]
++fn global_ignores_follow_git_configuration_and_xdg_default() {
++    // Run this test in its own process with isolated Git config, avoiding global
++    // environment mutation while other tests scan projects concurrently.
++    let Some(sandbox) = std::env::var_os("CODEGRAPH_TEST_IGNORE_SANDBOX") else {
++        let sandbox = unique_project("global_gitignore");
++        fs::create_dir_all(sandbox.join("home")).unwrap();
++        fs::create_dir_all(sandbox.join("xdg/git")).unwrap();
++        fs::write(sandbox.join("gitconfig"), "").unwrap();
++        let status = std::process::Command::new(std::env::current_exe().unwrap())
++            .args([
++                "--exact",
++                "global_ignores_follow_git_configuration_and_xdg_default",
++                "--nocapture",
++            ])
++            .env("CODEGRAPH_TEST_IGNORE_SANDBOX", &sandbox)
++            .env("HOME", sandbox.join("home"))
++            .env("USERPROFILE", sandbox.join("home"))
++            .env("XDG_CONFIG_HOME", sandbox.join("xdg"))
++            .env("GIT_CONFIG_GLOBAL", sandbox.join("gitconfig"))
++            .env("GIT_CONFIG_NOSYSTEM", "1")
++            .env_remove("GIT_CONFIG_COUNT")
++            .status()
++            .unwrap();
++        fs::remove_dir_all(sandbox).unwrap();
++        assert!(status.success());
++        return;
++    };
++    let sandbox = PathBuf::from(sandbox);
++    let project = sandbox.join("project");
++    fs::create_dir_all(&project).unwrap();
++    let git = |args: &[&str]| {
++        std::process::Command::new("git")
++            .arg("-C")
++            .arg(&project)
++            .args(args)
++            .output()
++            .unwrap()
++    };
++    assert!(git(&["init", "-q"]).status.success());
++    touch(&project, "xdg.ts", "export const x = 1;\n");
++    touch(&project, "global.ts", "export const g = 1;\n");
++    touch(&project, "local.ts", "export const l = 1;\n");
++    fs::write(sandbox.join("xdg/git/ignore"), "xdg.ts\n").unwrap();
++    fs::write(sandbox.join("global-ignore"), "global.ts\n").unwrap();
++    fs::write(sandbox.join("local-ignore"), "local.ts\n").unwrap();
++    let check = |expected: &str| {
++        let options = ExtractOptions {
++            include: vec!["**".into()],
++            ..ExtractOptions::default()
++        };
++        let scanned = scan_project(&project, &options).unwrap();
++        let policy = WatchPolicy::with_config(
++            &project,
++            &options.ignore_dirs,
++            &options.ignore_paths,
++            &options.include,
++            &[],
++        );
++        let db = codegraph_core::IndexPaths::resolve(&project, None)
++            .unwrap()
++            .current_db();
++        codegraph_watch::sync_project_once(&project).unwrap();
++        for path in ["xdg.ts", "global.ts", "local.ts"] {
++            let admitted = path != expected;
++            assert_eq!(
++                scanned.iter().any(|item| item == path),
++                admitted,
++                "scan {path}"
++            );
++            assert_eq!(policy.should_handle_file(path), admitted, "watch {path}");
++            let incremental = codegraph_watch::sync_changed_paths(&project, &db, [path]).unwrap();
++            assert_eq!(incremental.files_reindexed, 0);
++            assert_eq!(
++                codegraph_store::Store::open(&db)
++                    .unwrap()
++                    .file_by_path(path)
++                    .unwrap()
++                    .is_some(),
++                admitted,
++                "incremental {path}"
++            );
++        }
++    };
++    check("xdg.ts");
++    assert!(
++        git(&[
++            "config",
++            "--global",
++            "core.excludesFile",
++            sandbox.join("global-ignore").to_str().unwrap()
++        ])
++        .status
++        .success()
++    );
++    check("global.ts");
++    assert!(
++        git(&[
++            "config",
++            "--local",
++            "core.excludesFile",
++            sandbox.join("local-ignore").to_str().unwrap()
++        ])
++        .status
++        .success()
++    );
++    check("local.ts");
++    touch(&project, ".gitignore", "!local.ts\n");
++    check("");
++}
++
+ /// For each include pattern form, a file's membership in the engine scan output
+ /// must equal `WatchPolicy::should_handle_file`, proving the two matchers agree.
+ #[test]
+@@ -86,10 +550,9 @@ fn scan_and_watch_agree_on_include_file_verdicts() {
+     }
+ }
+
+-/// The specific #1063 blocker: `gen*` (a documented supported form) must both
+-/// INDEX and WATCH a gitignored `gen/helper.ts` consistently.
++/// Includes must not override the Git ignore scope in either scan or watch.
+ #[test]
+-fn gen_glob_indexes_and_watches_gitignored_file() {
++fn gen_glob_cannot_restore_gitignored_file() {
+     let project = unique_project("gen_glob");
+     touch(&project, ".gitignore", "gen/\n");
+     touch(&project, "gen/helper.ts", "export const g = 1;");
+@@ -101,8 +564,8 @@ fn gen_glob_indexes_and_watches_gitignored_file() {
+     };
+     let scanned = scan_project(&project, &options).expect("scan");
+     assert!(
+-        scanned.iter().any(|f| f == "gen/helper.ts"),
+-        "gen* must index gen/helper.ts: {scanned:?}"
++        !scanned.iter().any(|f| f == "gen/helper.ts"),
++        "gen* must respect Git ignore: {scanned:?}"
+     );
+
+     let policy = WatchPolicy::with_config(
+@@ -113,12 +576,12 @@ fn gen_glob_indexes_and_watches_gitignored_file() {
+         &[],
+     );
+     assert!(
+-        policy.should_handle_file("gen/helper.ts"),
+-        "gen* must watch gen/helper.ts (parity with scan)"
++        !policy.should_handle_file("gen/helper.ts"),
++        "gen* must not watch a Git-ignored file"
+     );
+     assert!(
+-        policy.should_watch_dir("gen"),
+-        "gen* must keep the gen/ dir watchable"
++        !policy.should_watch_dir("gen"),
++        "gen* must not descend through a Git-ignored directory"
+     );
+ }
+
+diff --git a/docs/site/en/guide/configuration.md b/docs/site/en/guide/configuration.md
+index 2027739..0a835ec 100644
+--- a/docs/site/en/guide/configuration.md
++++ b/docs/site/en/guide/configuration.md
+@@ -24,7 +24,7 @@ When the file exists it must have an `[app]` table with a `name`; without it eve
+ | `app.name`               | —                                                                                            | A name for the project.                                                                                                                                                                                              |
+ | `app.log_level`          | `info`                                                                                       | How much CodeGraph logs to standard error.                                                                                                                                                                           |
+ | `indexing.exclude`       | none                                                                                         | Paths left out of the index, written like `.gitignore` rules (`static/`, `gen*`).                                                                                                                                    |
+-| `indexing.include`       | none                                                                                         | Paths indexed even though `.gitignore` leaves them out, for source a second version-control system keeps out of Git. `exclude` still wins, and dependency directories such as `node_modules` are never brought back. |
++| `indexing.include`       | none                                                                                         | Restore paths excluded by configured `ignore_paths`. Git ignore rules (including nested `.gitignore` and global rules), `exclude`, and dependency directory filters take precedence; `include` cannot restore them. |
+ | `indexing.ignore_dirs`   | dependency, build and cache directories such as `node_modules`, `target`, `dist` and `.venv` | Directory names skipped at any depth. A list here **replaces** the default list, so repeat the defaults you want to keep.                                                                                            |
+ | `indexing.ignore_paths`  | Android `res/` resource directories                                                          | Path patterns skipped by default, in `.gitignore` form.                                                                                                                                                              |
+ | `indexing.max_file_size` | `1048576` (1 MiB)                                                                            | Larger files are recorded without being parsed.                                                                                                                                                                      |
+diff --git a/docs/site/guide/configuration.md b/docs/site/guide/configuration.md
+index 1046b2e..d65ee58 100644
+--- a/docs/site/guide/configuration.md
++++ b/docs/site/guide/configuration.md
+@@ -22,7 +22,7 @@ deprioritize = ["vendor/**"]
+ | `app.name`               | —                                                                | 项目名称。                                                                                                                                                       |
+ | `app.log_level`          | `info`                                                           | CodeGraph 向标准错误输出日志的详细程度。                                                                                                                         |
+ | `indexing.exclude`       | 无                                                               | 不纳入索引的路径，写法与 `.gitignore` 规则相同（`static/`、`gen*`）。                                                                                            |
+-| `indexing.include`       | 无                                                               | 即使被 `.gitignore` 排除也要索引的路径，适用于由另一套版本控制系统管理、未纳入 Git 的源码。`exclude` 的优先级更高，`node_modules` 等依赖目录始终不会被重新纳入。 |
++| `indexing.include`       | 无                                                               | 恢复被配置 `ignore_paths` 排除的路径。Git 忽略规则（含嵌套 `.gitignore` 和全局规则）、`exclude` 及依赖目录过滤优先；`include` 不能将它们重新纳入。 |
+ | `indexing.ignore_dirs`   | `node_modules`、`target`、`dist`、`.venv` 等依赖、构建和缓存目录 | 在任意层级跳过的目录名。在这里写入的列表会**替换**默认列表，需要保留的默认目录请一并写上。                                                                       |
+ | `indexing.ignore_paths`  | Android 的 `res/` 资源目录                                       | 默认跳过的路径规则，写法与 `.gitignore` 相同。                                                                                                                   |
+ | `indexing.max_file_size` | `1048576`（1 MiB）                                               | 超过此大小的文件只记录，不解析。                                                                                                                                 |

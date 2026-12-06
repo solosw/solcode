@@ -44,8 +44,24 @@ func writeCompressionJSON(w io.Writer, state *contextcompression.State) error {
 	if err := writeJSONHeader(w, &header); err != nil {
 		return err
 	}
-	if err := writeJSONArray(w, "sources", state.Sources); err != nil {
-		return err
+	if len(state.Sources) > 0 {
+		if _, err := io.WriteString(w, ",\"sources\":["); err != nil {
+			return err
+		}
+		scratch := make([]byte, 32<<10)
+		for i := range state.Sources {
+			if i > 0 {
+				if _, err := io.WriteString(w, ","); err != nil {
+					return err
+				}
+			}
+			if err := state.Sources[i].WriteJSON(w, scratch); err != nil {
+				return err
+			}
+		}
+		if _, err := io.WriteString(w, "]"); err != nil {
+			return err
+		}
 	}
 	if err := writeJSONArray(w, "blocks", state.Blocks); err != nil {
 		return err

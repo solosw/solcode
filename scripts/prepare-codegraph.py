@@ -76,6 +76,10 @@ def main():
         run(["cargo", "test", "--locked", "-p", "codegraph-store", "rebuild::tests", "--target-dir", str(cargo_target)], source)
         for tests in ("process::tests", "proxy::tests"):
             run(["cargo", "test", "--locked", "-p", "codegraph-daemon", "--lib", tests, "--target-dir", str(cargo_target)], source)
+        run(["cargo", "test", "--locked", "-p", "codegraph-watch", "--lib", "--target-dir", str(cargo_target)], source)
+        for tests in ("include_scan_watch_parity", "git_pending_fast_path"):
+            run(["cargo", "test", "--locked", "-p", "codegraph-watch", "--test", tests, "--target-dir", str(cargo_target)], source)
+        run(["cargo", "test", "--locked", "-p", "codegraph-extract", "--lib", "--test", "scan_membership", "--test", "scan_symlinks", "--target-dir", str(cargo_target)], source)
         triple = TARGETS[target]
         run(["cargo", "build", "--locked", "--release", "-p", "codegraph-rs", "--target", triple, "--target-dir", str(cargo_target)], source)
         name = "codegraph.exe" if args.os == "windows" else "codegraph"

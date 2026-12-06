@@ -453,8 +453,9 @@ func (p *sessionJSON) decode(file *os.File) (*Session, error) {
 		if len(p.ranges) != len(saved.Compression.Sources) {
 			return nil, fmt.Errorf("inconsistent archived sources")
 		}
+		archive := contextcompression.NewDiskArchive(file)
 		for i, r := range p.ranges {
-			saved.Compression.Sources[i] = contextcompression.DiskEntry(saved.Compression.Sources[i].Ref, file, r.start, r.size)
+			saved.Compression.Sources[i] = archive.Entry(saved.Compression.Sources[i].Ref, r.start, r.size)
 		}
 	}
 	return &saved, nil

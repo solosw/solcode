@@ -39,10 +39,18 @@ func (a *App) checkpointSessionDir() string {
 	return dir
 }
 
+// ensureCheckpointStore opens a store without changing the active run. Queries
+// for child or inactive sessions must not invalidate the parent checkpoint binding.
 func (a *App) ensureCheckpointStore(sessionID, workDir string) (*checkpoint.Store, error) {
 	if a == nil {
 		return nil, fmt.Errorf("app is nil")
 	}
+	a.ckpt.mu.Lock()
+	defer a.ckpt.mu.Unlock()
+	return a.checkpointStoreLocked(sessionID, workDir)
+}
+
+func (a *App) checkpointStoreLocked(sessionID, workDir string) (*checkpoint.Store, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		sessionID = "main"
@@ -55,21 +63,10 @@ func (a *App) ensureCheckpointStore(sessionID, workDir string) (*checkpoint.Stor
 		return nil, fmt.Errorf("session dir is empty")
 	}
 
-	a.ckpt.mu.Lock()
-	defer a.ckpt.mu.Unlock()
 	if a.ckpt.store != nil && a.ckpt.id == sessionID && a.ckpt.dir == dir && a.ckpt.workDir == workDir {
 		return a.ckpt.store, nil
 	}
-	store, err := checkpoint.NewStore(dir, sessionID, workDir, checkpoint.DefaultRetainTurns)
-	if err != nil {
-		return nil, err
-	}
-	a.ckpt.store = store
-	a.ckpt.id = sessionID
-	a.ckpt.dir = dir
-	a.ckpt.workDir = workDir
-	a.ckpt.baseline = nil
-	return store, nil
+	return checkpoint.NewStore(dir, sessionID, workDir, checkpoint.DefaultRetainTurns)
 }
 
 func (a *App) beginCheckpointTurn(sessionID, workDir, prompt string) (func(), error) {
@@ -78,17 +75,28 @@ func (a *App) beginCheckpointTurn(sessionID, workDir, prompt string) (func(), er
 }
 
 func (a *App) beginCheckpointRun(ctx context.Context, sessionID, workDir, prompt string) (context.Context, func(), error) {
-	store, err := a.ensureCheckpointStore(sessionID, workDir)
-	if err != nil {
-		return nil, nil, err
+	if a == nil {
+		return nil, nil, fmt.Errorf("app is nil")
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		sessionID = "main"
+	}
+	if workDir == "" {
+		workDir = a.Config.WorkDir
 	}
 	a.ckpt.mu.Lock()
-	if a.ckpt.store != store {
+	store, err := a.checkpointStoreLocked(sessionID, workDir)
+	if err != nil {
 		a.ckpt.mu.Unlock()
-		return nil, nil, fmt.Errorf("checkpoint session changed before turn start")
+		return nil, nil, err
 	}
 	turn, err := store.BeginTurn(prompt)
 	if err == nil {
+		a.ckpt.store = store
+		a.ckpt.id = sessionID
+		a.ckpt.dir = a.checkpointSessionDir()
+		a.ckpt.workDir = workDir
 		a.ckpt.baseline = nil
 		a.ckpt.unavailable = nil
 		a.ckpt.turn = turn
@@ -96,9 +104,6 @@ func (a *App) beginCheckpointRun(ctx context.Context, sessionID, workDir, prompt
 	a.ckpt.mu.Unlock()
 	if err != nil {
 		return nil, nil, err
-	}
-	if workDir == "" {
-		workDir = a.Config.WorkDir
 	}
 	end := func() {
 		a.ckpt.mu.Lock()

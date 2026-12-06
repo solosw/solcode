@@ -17,6 +17,71 @@ import (
 // Never follow archive-created symlinks during extraction. Limits allow the
 // single native executable, with a hard bound on unpacked content.
 func extract(ctx context.Context, data []byte, zipped bool, root string) error {
+	return extractReader(ctx, bytes.NewReader(data), zipped, root)
+}
+
+func extractReader(ctx context.Context, source io.Reader, zipped bool, root string) error {
+	if zipped {
+		data, err := io.ReadAll(source)
+		if err != nil {
+			return err
+		}
+		return extractZip(ctx, data, root)
+	}
+	return extractTarGz(ctx, source, root)
+}
+
+func extractZip(ctx context.Context, data []byte, root string) error {
+	return extractArchive(ctx, func(write func(string, os.FileMode, int64, io.Reader) error) error {
+		archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return err
+		}
+		for _, entry := range archive.File {
+			reader, err := entry.Open()
+			if err != nil {
+				return err
+			}
+			err = write(entry.Name, entry.Mode(), int64(entry.UncompressedSize64), reader)
+			_ = reader.Close()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}, root)
+}
+
+func extractTarGz(ctx context.Context, source io.Reader, root string) error {
+	return extractArchive(ctx, func(write func(string, os.FileMode, int64, io.Reader) error) error {
+		gz, err := gzip.NewReader(source)
+		if err != nil {
+			return err
+		}
+		defer gz.Close()
+		archive := tar.NewReader(gz)
+		for {
+			header, err := archive.Next()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			reader := io.Reader(archive)
+			size := header.Size
+			if header.Typeflag == tar.TypeSymlink {
+				reader = strings.NewReader(header.Linkname)
+				size = int64(len(header.Linkname))
+			}
+			if err := write(header.Name, header.FileInfo().Mode(), size, reader); err != nil {
+				return err
+			}
+		}
+	}, root)
+}
+
+func extractArchive(ctx context.Context, read func(func(string, os.FileMode, int64, io.Reader) error) error, root string) error {
 	rootFS, err := os.OpenRoot(root)
 	if err != nil {
 		return err
@@ -80,47 +145,8 @@ func extract(ctx context.Context, data []byte, zipped bool, root string) error {
 		}
 		return closeErr
 	}
-	if zipped {
-		archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-		if err != nil {
-			return err
-		}
-		for _, entry := range archive.File {
-			reader, err := entry.Open()
-			if err != nil {
-				return err
-			}
-			err = write(entry.Name, entry.Mode(), int64(entry.UncompressedSize64), reader)
-			_ = reader.Close()
-			if err != nil {
-				return err
-			}
-		}
-	} else {
-		gz, err := gzip.NewReader(bytes.NewReader(data))
-		if err != nil {
-			return err
-		}
-		defer gz.Close()
-		archive := tar.NewReader(gz)
-		for {
-			header, err := archive.Next()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			reader := io.Reader(archive)
-			size := header.Size
-			if header.Typeflag == tar.TypeSymlink {
-				reader = strings.NewReader(header.Linkname)
-				size = int64(len(header.Linkname))
-			}
-			if err := write(header.Name, header.FileInfo().Mode(), size, reader); err != nil {
-				return err
-			}
-		}
+	if err := read(write); err != nil {
+		return err
 	}
 	for _, link := range links {
 		if err := rootFS.MkdirAll(filepath.Dir(link.path), 0o755); err != nil {

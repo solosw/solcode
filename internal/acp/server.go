@@ -127,8 +127,24 @@ func defaultAppFactory(cfg config.Config, opts ...app.Option) (*app.App, config.
 	return application, cfg, err
 }
 
+type readWriteCloser struct {
+	io.Reader
+	io.Writer
+}
+
+func (readWriteCloser) Close() error { return nil }
+
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
-	s.conn = NewConn(r, w)
+	return s.ServeConn(ctx, readWriteCloser{Reader: r, Writer: w})
+}
+
+// ServeConn serves one ACP connection and closes the server's session state when
+// the connection ends. A Server is intended to serve one connection only.
+func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriteCloser) error {
+	if rw == nil {
+		return fmt.Errorf("ACP connection is nil")
+	}
+	s.conn = NewConn(rw, rw)
 	defer s.Close()
 	for {
 		if err := ctx.Err(); err != nil {
