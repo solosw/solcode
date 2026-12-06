@@ -170,6 +170,8 @@ type Config struct {
 	Image ImageConfig `json:"image,omitempty"`
 	// ComputerUse enables the embedded native desktop MCP runtime by default.
 	ComputerUse ComputerUseConfig `json:"computer_use,omitempty"`
+	// Checkpoint controls turn-start file snapshots used by code rewind.
+	Checkpoint CheckpointConfig `json:"checkpoint,omitempty"`
 	// CodeGraph runs the embedded semantic index automatically unless disabled.
 	CodeGraph CodeGraphConfig `json:"codegraph,omitempty"`
 	// Jev configures the TypeSafe System One decision layer. Available catalog
@@ -231,6 +233,13 @@ type BatchPTCConfig struct {
 // ComputerUseBackendNative selects the bundled native MCP runtime. The legacy
 // robotgo backend is no longer registered.
 const ComputerUseBackendNative = "open-computer-use"
+
+// CheckpointConfig controls code-only rewind snapshots.
+// Checkpoints are opt-in because turn-start scans can fail on files that become
+// unavailable during a prompt.
+type CheckpointConfig struct {
+	Enabled bool `json:"enabled,omitempty"`
+}
 
 // CodeGraphConfig defaults to enabled. RuntimeDir is a development-only override
 // for a directory containing the native executable; releases embed it directly.
@@ -1483,6 +1492,10 @@ func applyJSONConfig(cfg *Config, data []byte) error {
 			}
 		case "codegraph":
 			if err := json.Unmarshal(value, &cfg.CodeGraph); err != nil {
+				return err
+			}
+		case "checkpoint":
+			if err := json.Unmarshal(value, &cfg.Checkpoint); err != nil {
 				return err
 			}
 		case "computer_use":

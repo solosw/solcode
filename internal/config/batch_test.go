@@ -6,6 +6,20 @@ import (
 	"testing"
 )
 
+func TestCheckpointDefaultsToDisabled(t *testing.T) {
+	if Default().Checkpoint.Enabled {
+		t.Fatal("checkpoints must be disabled by default")
+	}
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"checkpoint":{"enabled":true}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || !cfg.Checkpoint.Enabled {
+		t.Fatalf("explicit checkpoint enable: %+v, error: %v", cfg.Checkpoint, err)
+	}
+}
+
 func TestBatchSettingsLoadAndPartialOverlay(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "settings.json")

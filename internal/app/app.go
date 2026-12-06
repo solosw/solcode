@@ -281,7 +281,15 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 	engineCfg.ShouldInjectWorkingSet = jev.shouldInjectWorkingSet()
 	engineCfg.Guardrail = jev.guardrail()
 	engineCfg.TerminalRunner = options.terminalRunner
-	engineCfg.BindCheckpoint = application.bindRunCheckpoint
+	if cfg.Checkpoint.Enabled {
+		engineCfg.BindCheckpoint = application.bindRunCheckpoint
+	} else {
+		engineCfg.CaptureCheckpoint = nil
+		engineCfg.CaptureBaselineCheckpoint = nil
+		engineCfg.UncaptureCheckpoint = nil
+		engineCfg.ListCheckpointPaths = nil
+		engineCfg.FingerprintBaseline = nil
+	}
 	application.configureContextCompression(&engineCfg)
 	engineCfg.AskUserAutoSelect = application.askUserAutoSelect
 	engineCfg.SolAPI = application.handleSolAPI
@@ -932,11 +940,14 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 		MaxTurns:     maxTurns,
 	}
 	projectKnowledge := a.projectKnowledgeForRequest(ctx, current, prompt)
-	ctx, endCheckpointTurn, err := a.beginCheckpointRun(ctx, sessionID, workDir, prompt)
-	if err != nil {
-		return agent.AgentResult{}, fmt.Errorf("begin checkpoint: %w", err)
+	if a.Config.Checkpoint.Enabled {
+		var endCheckpointTurn func()
+		ctx, endCheckpointTurn, err = a.beginCheckpointRun(ctx, sessionID, workDir, prompt)
+		if err != nil {
+			return agent.AgentResult{}, fmt.Errorf("begin checkpoint: %w", err)
+		}
+		defer endCheckpointTurn()
 	}
-	defer endCheckpointTurn()
 	result := a.runMainAgentWithHistory(ctx, func() engine.RunResult {
 		promptIndex := len(current.Messages)
 		return a.Engine.RunWithHistory(ctx, engine.RunRequest{
