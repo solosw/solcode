@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -34,7 +35,7 @@ func (c *streamableClient) Start(ctx context.Context) error {
 	if c.session != nil {
 		return nil
 	}
-	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "solcode", Version: "0.1.0"}, nil)
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "solcode", Version: "0.1.0"}, &sdkmcp.ClientOptions{KeepAlive: time.Minute})
 	httpClient := newHeaderHTTPClient(c.server.Headers)
 	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{Endpoint: c.server.URL, HTTPClient: httpClient, MaxRetries: 5}, nil)
 	if err != nil {
@@ -92,6 +93,7 @@ const defaultMCPHTTPTimeout = 2 * time.Minute
 type headerRoundTripper struct {
 	base    http.RoundTripper
 	headers map[string]string
+	timeout time.Duration
 }
 
 func (r *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -100,15 +102,41 @@ func (r *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	for key, value := range r.headers {
 		clone.Header.Set(key, value)
 	}
-	return r.base.RoundTrip(clone)
+	// GET carries the long-lived SSE stream; its caller owns cancellation.
+	if req.Method == http.MethodGet || r.timeout <= 0 {
+		return r.base.RoundTrip(clone)
+	}
+	ctx, cancel := context.WithTimeout(clone.Context(), r.timeout)
+	response, err := r.base.RoundTrip(clone.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	response.Body = &cancelResponseBody{ReadCloser: response.Body, cancel: cancel}
+	return response, nil
+}
+
+type cancelResponseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelResponseBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.cancel()
+	}
+	return n, err
+}
+
+func (b *cancelResponseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
 }
 
 func newHeaderHTTPClient(headers map[string]string) *http.Client {
-	base := httpproxy.Transport()
-	if len(headers) == 0 {
-		return &http.Client{Timeout: defaultMCPHTTPTimeout, Transport: base}
-	}
-	return &http.Client{Timeout: defaultMCPHTTPTimeout, Transport: &headerRoundTripper{base: base, headers: headers}}
+	return &http.Client{Transport: &headerRoundTripper{base: httpproxy.Transport(), headers: headers, timeout: defaultMCPHTTPTimeout}}
 }
 
 func NewTestHeaderRoundTripper(base http.RoundTripper, headers map[string]string) http.RoundTripper {

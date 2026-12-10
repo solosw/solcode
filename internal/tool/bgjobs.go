@@ -240,7 +240,7 @@ func (m *BackgroundJobs) StartWithContext(parent context.Context, command, workD
 		code, err := run(ctx, job.stdout, job.stderr)
 		err = errors.Join(err, closeCommandOutput(job.stdout, job.stderr))
 		job.mu.Lock()
-		defer job.mu.Unlock()
+		job.cancel = nil
 		job.finishedAt = time.Now()
 		job.exitCode = code
 		switch {
@@ -259,6 +259,10 @@ func (m *BackgroundJobs) StartWithContext(parent context.Context, command, workD
 		default:
 			job.status = JobCompleted
 		}
+		job.mu.Unlock()
+		m.mu.Lock()
+		m.trimLocked()
+		m.mu.Unlock()
 	}()
 
 	return id
@@ -382,30 +386,38 @@ func (m *BackgroundJobs) Cancel(id string) bool {
 	m.mu.Lock()
 	job := m.jobs[id]
 	m.mu.Unlock()
-	if job == nil || job.cancel == nil {
+	if job == nil {
 		return false
 	}
-	job.cancel()
+	job.mu.Lock()
+	cancel := job.cancel
+	job.mu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
 	return true
 }
 
 func (m *BackgroundJobs) trimLocked() {
-	for len(m.order) > m.maxKeep {
-		oldest := m.order[0]
-		job := m.jobs[oldest]
-		if job != nil {
-			job.mu.Lock()
-			running := job.status == JobRunning
-			job.mu.Unlock()
-			if running {
-				// Keep running jobs; stop trimming to avoid dropping live work.
-				return
-			}
-			job.stdout.remove()
-			job.stderr.remove()
-			delete(m.jobs, oldest)
+	finished := 0
+	for i := len(m.order) - 1; i >= 0; i-- {
+		id := m.order[i]
+		job := m.jobs[id]
+		job.mu.Lock()
+		running := job.status == JobRunning
+		job.mu.Unlock()
+		if running {
+			continue
 		}
-		m.order = m.order[1:]
+		finished++
+		if finished <= m.maxKeep {
+			continue
+		}
+		job.stdout.remove()
+		job.stderr.remove()
+		delete(m.jobs, id)
+		m.order = append(m.order[:i], m.order[i+1:]...)
 	}
 }
 

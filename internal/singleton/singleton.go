@@ -85,7 +85,9 @@ func dialOnce(ctx context.Context, path string) (net.Conn, error) {
 	return conn, nil
 }
 
-func Serve(ctx context.Context, path string, idle time.Duration, handler func(context.Context, net.Conn)) error {
+// Serve starts auxiliary services only after acquiring the backend ownership lock.
+// Each service returns cleanup that runs before the socket and lock are released.
+func Serve(ctx context.Context, path string, idle time.Duration, handler func(context.Context, net.Conn), services ...func(context.Context) (func(), error)) error {
 	if runtime.GOOS == "windows" {
 		return errors.New("singleton backend Unix sockets are not supported on Windows")
 	}
@@ -145,6 +147,14 @@ func Serve(ctx context.Context, path string, idle time.Duration, handler func(co
 		case <-stop:
 		}
 	}()
+	for _, start := range services {
+		cleanup, err := start(serverCtx)
+		if err != nil {
+			stopServer()
+			return err
+		}
+		defer cleanup()
+	}
 	for {
 		if idle > 0 {
 			_ = unixListener.SetDeadline(time.Now().Add(200 * time.Millisecond))

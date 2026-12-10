@@ -13,6 +13,74 @@ import (
 	"time"
 )
 
+func TestBackgroundFinishedJobReleasesContext(t *testing.T) {
+	jobs := NewBackgroundJobs(2)
+	released := make(chan struct{}, 1)
+	func() {
+		payload := new([1 << 20]byte)
+		runtime.SetFinalizer(payload, func(*[1 << 20]byte) { released <- struct{}{} })
+		type contextKey struct{}
+		ctx := context.WithValue(context.Background(), contextKey{}, payload)
+		id := jobs.StartWithContext(ctx, "context owner", "", time.Minute, func(ctx context.Context, _, _ *safeBuffer) (int, error) {
+			if ctx.Value(contextKey{}) == nil {
+				return 1, errors.New("missing context value")
+			}
+			return 0, nil
+		})
+		if _, err := jobs.Wait(t.Context(), id, time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for {
+		runtime.GC()
+		select {
+		case <-released:
+			runtime.KeepAlive(jobs)
+			return
+		case <-deadline.C:
+			runtime.KeepAlive(jobs)
+			t.Fatal("completed background job retained its parent context")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestBackgroundFinishedRetentionBehindRunningJob(t *testing.T) {
+	jobs := NewBackgroundJobs(2)
+	release := make(chan struct{})
+	first := jobs.Start("running", "", time.Minute, func(context.Context, *safeBuffer, *safeBuffer) (int, error) { <-release; return 0, nil })
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	for range 8 {
+		id := jobs.Start("finished", "", time.Minute, func(context.Context, *safeBuffer, *safeBuffer) (int, error) { return 0, nil })
+		if _, err := jobs.Wait(t.Context(), id, time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(jobs.List()); got != 3 {
+		t.Errorf("running plus retained finished jobs = %d, want 3", got)
+	}
+	jobs.mu.Lock()
+	firstJob := jobs.jobs[first]
+	jobs.mu.Unlock()
+	close(release)
+	select {
+	case <-firstJob.done:
+	case <-time.After(time.Second):
+		t.Fatal("first job did not finish")
+	}
+	if got := len(jobs.List()); got != 2 {
+		t.Errorf("finished retention after final completion = %d, want 2", got)
+	}
+}
+
 func TestSafeBufferSpillsAndPreservesPreview(t *testing.T) {
 	for _, chunkSize := range []int{1, 8192, 65536} {
 		s := &safeBuffer{}

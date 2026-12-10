@@ -173,6 +173,53 @@ func TestServeRejectsLiveBackend(t *testing.T) {
 	}
 }
 
+func TestServeServiceLifecycleAndOwnership(t *testing.T) {
+	path := testSocketPath(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ready, closed := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, path, 0, func(context.Context, net.Conn) {}, func(ctx context.Context) (func(), error) {
+			close(ready)
+			return func() {
+				if ctx.Err() == nil {
+					t.Error("service context remains live on backend stop")
+				}
+				close(closed)
+			}, nil
+		})
+	}()
+	select {
+	case <-ready:
+	case <-time.After(time.Second):
+		t.Fatal("service did not start")
+	}
+	err := Serve(ctx, path, 0, func(context.Context, net.Conn) {}, func(context.Context) (func(), error) {
+		t.Error("a second backend started its service without owning the lock")
+		return func() {}, nil
+	})
+	if err != ErrBackendRunning {
+		t.Fatalf("second backend = %v", err)
+	}
+	if err := Stop(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("backend did not stop")
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("service cleanup was not called")
+	}
+}
+
 func waitSocket(t *testing.T, path string) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)

@@ -62,6 +62,7 @@ func main() {
 	var nativeWorker bool
 	var backendMode bool
 	var backendStart bool
+	var serveMode bool
 	var standalone bool
 
 	flag.StringVar(&configPath, "config", "", "Path to JSON config file")
@@ -75,6 +76,10 @@ func main() {
 	flag.BoolVar(&nativeWorker, "native-worker", false, "Internal: run one isolated llama.cpp generate/embed then exit")
 	flag.BoolVar(&backendMode, "backend", false, "Internal: run singleton ACP backend")
 	flag.BoolVar(&standalone, "standalone", false, "Run without the singleton backend")
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: solcode [flags] [serve | acp | backend start|status|stop]")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if addr := os.Getenv("SOLCODE_PPROF_ADDR"); addr != "" {
@@ -126,6 +131,8 @@ func main() {
 		switch strings.ToLower(strings.TrimSpace(flag.Arg(0))) {
 		case "acp":
 			acpMode = true
+		case "serve":
+			serveMode = true
 		default:
 			if prompt == "" {
 				prompt = flag.Arg(0)
@@ -133,6 +140,10 @@ func main() {
 		}
 	}
 
+	if serveMode && (prompt != "" || standalone || flag.NArg() != 1) {
+		fmt.Fprintln(os.Stderr, "serve cannot be combined with --prompt, --standalone or extra arguments; place flags before serve")
+		os.Exit(2)
+	}
 	cfg, err := config.LoadForStartup(context.Background(), configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
@@ -141,7 +152,7 @@ func main() {
 	if workDir != "" {
 		applyWorkDirOverride(&cfg, workDir)
 	}
-	if modelOverride != "" && (standalone || backendMode) {
+	if modelOverride != "" && (standalone || backendMode || serveMode) {
 		cfg.Model = modelOverride
 		if err := cfg.Normalize(); err != nil {
 			fmt.Fprintf(os.Stderr, "model override: %v\n", err)
@@ -149,7 +160,13 @@ func main() {
 		}
 	}
 
-	if backendMode {
+	if serveMode {
+		cfg.AgentServer.Enabled = true
+		if maxTurns > 0 {
+			cfg.MaxTurns = maxTurns
+		}
+	}
+	if backendMode || serveMode {
 		if err := runBackend(cfg, timeout, maxTurns); err != nil {
 			fmt.Fprintf(os.Stderr, "run backend: %v\n", err)
 			os.Exit(1)
@@ -341,8 +358,14 @@ func runBackend(cfg config.Config, timeout time.Duration, maxTurns int) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return singleton.Serve(ctx, path, backendIdleTimeout, func(ctx context.Context, conn net.Conn) {
+	idle := backendIdleTimeout
+	if cfg.AgentServer.Enabled {
+		idle = 0
+	}
+	return singleton.Serve(ctx, path, idle, func(ctx context.Context, conn net.Conn) {
 		_ = newACPServer(cfg, timeout, maxTurns).ServeConn(ctx, conn)
+	}, func(ctx context.Context) (func(), error) {
+		return startAgentHTTP(ctx, cfg, stop, os.Stderr)
 	})
 }
 

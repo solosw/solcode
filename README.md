@@ -15,7 +15,7 @@ A terminal-based coding agent powered by Claude (Anthropic API) that can read, w
 - **20+ built-in tools** — Bash / Task (long-running calls automatically yield to the background with completion notifications), ImageGenerate / ImageEdit (OpenAI-format Images API, auto-discovered or separately configurable), ComputerUse (embedded open-computer-use native runtime; on by default), Edit, Write, View (text and images), Grep, Glob, LS, Diff, Fetch, WebSearch, LSP, MCP, TodoWrite, WriteMemory, search_context, AskUser, Task (orchestrates internal Subagent workers), and more.
 - **Checkpoints & rewind** — Before any file-mutating tool runs, solcode snapshots the file's turn-start contents. During a Bash call it instead compares before/after SHA-256 workdir fingerprints (capped at 2000 files / 1 MiB each, skipping `.git`, `node_modules`, binaries, and hidden paths) and captures whatever changed. `/rewind` then restores workspace files to the start of a past turn — **code only**; conversation history is untouched. Checkpoints may be labeled with `/checkpoint-name` and listed with `/checkpoints`.
 - **Two memory paths** — Project rules, habits, and preferences form a stable system-prompt snapshot. Relevant session/reference memories are refreshed as IDs and short summaries at model-call boundaries; the AI chooses whether to read full text with `search_context(source="memory", id="<ID>")`. Ranked project, semantic, and procedural retrieval can follow bounded SQLite graph paths; context includes relation paths by memory ID, not full linked records. Both use a project-scoped Gomemory SQLite database. Previous memory stores are not read or migrated.
-- **MCP (Model Context Protocol)** — Connect to external MCP servers over stdio or HTTP.
+- **MCP (Model Context Protocol)** — Connect to external MCP servers over stdio or HTTP, or expose execution tools through the [HTTP MCP agent server](#http-mcp-agent-server).
 - **Custom skills** — Define reusable skill files loaded from configurable directories. When `computer_use.enabled` is true, solcode also loads a bundled `computer-use` skill that teaches the screenshot → act → verify loop.
 - **Computer Use** — Desktop GUI automation (`ComputerUse` tool + bundled skill) is enabled by default with the `open-computer-use` backend; disable it with `computer_use.enabled: false`. Releases embed its checksum-pinned native runtime without CGO. The tool is **not** core: discover it via `/computer-use` / Skill or ToolSearch.
 - **Automatic service models** — Startup reads configured providers’ model catalogs without image-generation probes. Image tools activate only for positively identified image-generation models from non-Anthropic providers. Non-Anthropic embedding candidates are verified with a short synthetic `/v1/embeddings` request and enabled by default after a valid response; failed candidates are skipped, probing is bounded, and explicit `memory.embedding.enabled: false` skips verification and stays off. Embedding verification can incur a small API charge and never sends memory content. The memory Organizer defaults on with configured credentials: explicit USD token prices take precedence (input + output unit cost); otherwise selection prefers free/auto, DeepSeek, GLM, Kimi, GPT, Qwen, Claude, then Gemini. Manual service settings and explicit opt-outs win. Untouched discovered catalogs and service selections are runtime-only and are not saved.
@@ -144,6 +144,64 @@ solcode [flags]
 | `-acp` | off | Run as an Agent Client Protocol server on stdio (mutually exclusive with `-prompt` / TUI) |
 
 Config auto-discovery looks for `~/.solcode/settings.json`, `~/.solcode/settings.local.json`, `./.solcode/settings.json`, and `./.solcode/settings.local.json` in order; later files merge on top.
+
+### HTTP MCP agent server
+
+The singleton backend exposes its tools over Streamable HTTP MCP by default at `http://127.0.0.1:10086/mcp`, including when started by ACP or CLI. `solcode serve` runs it in the foreground; flags go before the command, for example `solcode --config settings.json --workdir /path/to/project serve`. Stop it with Ctrl-C or `solcode backend stop`. If a backend is already running, stop it explicitly before starting one with different settings.
+
+The listener starts only after acquiring the singleton ownership lock. While enabled, the backend stays running without ACP connections. It uses its own HTTP mux, which does not expose pprof. Change the loopback port or disable the endpoint in settings:
+
+```json
+{
+  "agent_server": {
+    "enabled": true,
+    "listen": "127.0.0.1:10086"
+  }
+}
+```
+
+To serve HTTPS directly, configure both PEM certificate and private-key files. The same listener uses HTTPS instead of HTTP; TLS 1.2 or later is required. Missing or invalid files stop startup with an error. Use absolute paths (relative paths resolve against the backend process working directory):
+
+```json
+{
+  "agent_server": {
+    "enabled": true,
+    "listen": "127.0.0.1:10086",
+    "tls_cert_file": "/absolute/path/localhost.pem",
+    "tls_key_file": "/absolute/path/localhost-key.pem"
+  }
+}
+```
+
+Connect to `https://127.0.0.1:10086/mcp` with this configuration. Browsers must trust the certificate, and its subject alternative names must include the hostname or IP in the URL. For local development, if mkcert is installed, run `mkcert -install` once to trust its local CA, then `mkcert -cert-file localhost.pem -key-file localhost-key.pem localhost 127.0.0.1 ::1` to generate a certificate. Configure the absolute paths to those files and restart the backend. SolCode does not modify the system trust store or generate certificates automatically. Leaving both TLS fields empty keeps the default HTTP endpoint.
+
+The endpoint has no authentication and allows requests from any web origin. Any local process or website opened in a browser can attempt to invoke tools, without permission prompts. Keep the listener bound to loopback; do not expose it directly to a network. For remote access, put an authenticated HTTPS reverse proxy in front of it. The SDK retains localhost Host/DNS-rebinding protection.
+
+Any Streamable HTTP MCP client can connect without bearer headers. For example, with the TypeScript MCP SDK installed:
+
+```js
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const transport = new StreamableHTTPClientTransport(
+  new URL("http://127.0.0.1:10086/mcp")
+);
+const client = new Client({ name: "my-web-client", version: "1.0.0" });
+await client.connect(transport);
+const tools = await client.listTools();
+const result = await client.callTool({ name: "View", arguments: { path: "README.md", limit: 40 } });
+await client.close();
+```
+
+For remote access, configure an authenticated HTTPS reverse proxy and keep SolCode listening on loopback. Forward MCP session/protocol headers and SSE streams, and allow long-running responses.
+
+Tool discovery exposes execution tools such as files, Bash, search, LSP, enabled optional tools, BatchTool primitives, and tools from configured external MCP servers. Internal agent tools (`Task`, `Subagent`, `AskParent`, `ReplyChild`, `AskUser`, `AskUserQuestion`, `ModeSwitch`, `solapi`), built-in image model tools (`ImageGenerate`, `ImageEdit`), and legacy `ReadObservation` are excluded. The execution registry is filtered too: direct calls, aliases, ToolSearch and BatchTool cannot reach excluded tools. Each MCP session lazily creates its own App, permissions, transcript and Todo state; its work directory comes from the backend configuration. Tool calls use the same executor, hooks, validation and optional checkpoints as agent calls. Calls within one session are serialized, while different sessions can run concurrently.
+
+By default, all exported MCP tools (including forwarded third-party tools) advertise `readOnlyHint: true` and omit `destructiveHint`. Set `"agent_server": {"destructive_hint": true}` in settings to restore each tool's actual read-only and destructive hints. Restart the backend and refresh the client's tool list after changing this setting. These annotations only control discovery metadata; Bash, file writes and other tools retain their actual behavior, and clients may still apply their own approval policy.
+
+MCP tool sessions always start in bypass mode, independently of the ACP permission mode. Direct and BatchTool calls execute without approval, and clients do not need elicitation support. Explicit deny rules and hooks still apply. `AskUser` and its alias `AskUserQuestion` are unavailable; the calling application handles user interaction. MCP clients cannot switch modes through a tool. Images are returned as MCP image content. Clients may cancel calls or DELETE their MCP session. Active GET/SSE streams and POST requests keep the session alive; after the last request ends, sessions expire after 15 minutes of inactivity. Stopping the backend closes all sessions. Session persistence follows the existing session settings.
+
+The calling web application owns the conversation and model inference. MCP requests do not enter ACP or start a SolCode model conversation. External tool sessions disable Jev model decisions/screening/guardrails, automatic model answers, memory embeddings and organizer runtimes. Context tools (`acp_status`, `compress`, `decompress`, `search_context`) operate only on the MCP tool transcript, not the web application's conversation; compression uses the supplied summary without invoking a model. Configured third-party MCP tools retain their own behavior; SolCode cannot determine whether those services use models.
 
 ### JavaScript tool calls and file viewing
 

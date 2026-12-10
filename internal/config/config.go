@@ -156,6 +156,7 @@ type Config struct {
 	Workflows        WorkflowsConfig                `json:"workflows,omitempty"`
 	BackgroundTasks  BackgroundTasksConfig          `json:"background_tasks,omitempty"`
 	Batch            BatchConfig                    `json:"batch,omitempty"`
+	AgentServer      AgentServerConfig              `json:"agent_server,omitempty"`
 	MCP              MCPConfig                      `json:"mcp,omitempty"`
 	MCPServers       []MCPServerConfig              `json:"mcp_servers,omitempty"`
 	LSP              LSPConfig                      `json:"lsp,omitempty"`
@@ -595,6 +596,7 @@ func Default() Config {
 		WorkDir:          wd,
 		MaxTurns:         0,
 		BackgroundTasks:  BackgroundTasksConfig{Enabled: true, YieldAfterMS: DefaultBackgroundYieldAfterMS},
+		AgentServer:      AgentServerConfig{Enabled: true, Listen: "127.0.0.1:10086"},
 		Batch:            BatchConfig{MaxReadRetries: 1, PTC: BatchPTCConfig{Enabled: true}},
 		Stream:           true,
 		Thinking:         true,
@@ -736,6 +738,9 @@ func defaultSettingsPayload(workDir string) map[string]any {
 }
 
 func (cfg *Config) Normalize() error {
+	if err := cfg.AgentServer.Normalize(); err != nil {
+		return err
+	}
 	if err := validateEfforts(cfg.SupportedEfforts); err != nil {
 		return err
 	}
@@ -1455,6 +1460,10 @@ func applyJSONConfig(cfg *Config, data []byte) error {
 			}
 		case "skills":
 			if err := applySkillsJSON(&cfg.Skills, value); err != nil {
+				return err
+			}
+		case "agent_server":
+			if err := json.Unmarshal(value, &cfg.AgentServer); err != nil {
 				return err
 			}
 		case "mcp":
