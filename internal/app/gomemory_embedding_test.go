@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	gomemory "github.com/solosw/gomemory"
 	"github.com/solosw/gomemory/adapters/sqlite"
@@ -33,6 +34,31 @@ func (p *memoryEmbeddingProviderStub) EmbedDocument(ctx context.Context, text st
 	return p.document(ctx, text)
 }
 func (p *memoryEmbeddingProviderStub) Close() error { p.closed = true; return nil }
+
+func TestMemoryInitializationBoundsEmbeddingProbe(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	cfg := config.Default()
+	cfg.WorkDir = t.TempDir()
+	cfg.Memory.Path = filepath.Join(t.TempDir(), "memory.db")
+	cfg.Memory.Embedding = config.EmbeddingConfig{Enabled: true, Type: "api", Model: "probe", APIKey: "test", BaseURL: server.URL, TimeoutSec: 300}
+	started := time.Now()
+	runtime, err := openMemoryRuntime(t.Context(), cfg)
+	if runtime != nil {
+		defer runtime.close()
+		t.Fatal("stalled probe unexpectedly initialized memory")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected initialization timeout, got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > memoryInitializationTimeout+3*time.Second {
+		t.Fatalf("initialization exceeded its deadline: %v", elapsed)
+	}
+}
 
 func TestMemoryEmbeddingsDisabledNeedsNoProvider(t *testing.T) {
 	components, err := openMemoryEmbeddings(t.Context(), config.EmbeddingConfig{Type: "gguf", Model: "missing.gguf"})

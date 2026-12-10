@@ -15,6 +15,46 @@ import (
 	"github.com/solosw/solcode/internal/tool"
 )
 
+func TestACPMemoryDatabaseFailureKeepsSessionUsable(t *testing.T) {
+	badPath := filepath.Join(t.TempDir(), "memory.db")
+	if err := os.WriteFile(badPath, []byte("invalid memory database"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := newACPHarnessWithConfig(t, func(cfg config.Config) config.Config {
+		cfg.Memory.Enabled, cfg.Memory.Embedding.Enabled = true, false
+		cfg.Memory.Path = badPath
+		cfg.Memory.Organizer.Enabled, cfg.Jev.Enabled, cfg.ComputerUse.Enabled = false, false, false
+		disabled := false
+		cfg.CodeGraph.Enabled = &disabled
+		return cfg
+	}, func(ctx context.Context, application *app.App, sessionID, _, _ string, _ int, emit StreamEmitter) (agent.AgentResult, error) {
+		if _, err := application.ReadMemory(ctx, tool.MemoryReadRequest{}); err == nil {
+			t.Error("expected unavailable memory")
+		}
+		emit.Text("prompt still works")
+		return agent.AgentResult{Output: "prompt still works"}, nil
+	})
+	mustCall(t, client, MethodInitialize, map[string]any{"protocolVersion": 1})
+	var created SessionNewResult
+	if err := json.Unmarshal(mustCall(t, client, MethodSessionNew, map[string]any{"cwd": t.TempDir()}), &created); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		mustCall(t, client, MethodSessionPrompt, map[string]any{
+			"sessionId": created.SessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "continue"}},
+		})
+	}
+	waitFor(t, func() bool {
+		for _, update := range client.snapshot() {
+			if update.Update.SessionUpdate == "status_update" && strings.Contains(update.Update.Message, "open memory database") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 func TestACPNewSessionDefaultsToCrossSessionMemory(t *testing.T) {
 	client := newACPHarness(t, func(ctx context.Context, application *app.App, sessionID, _, _ string, _ int, _ StreamEmitter) (agent.AgentResult, error) {
 		current, err := application.Sessions.Load(ctx, session.SessionID(sessionID))

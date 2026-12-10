@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -56,7 +57,25 @@ func memoryConfigurationChanged(previous, next config.Config) bool {
 	return previous.WorkDir != next.WorkDir || previous.Memory.Enabled != next.Memory.Enabled || previous.Memory.Path != next.Memory.Path || !reflect.DeepEqual(previous.Memory.Embedding, next.Memory.Embedding)
 }
 
+const memoryInitializationTimeout = 10 * time.Second
+
+// Memory is optional: an unavailable store must not reject an ACP session or
+// prevent a settings reload. Keep the configured preference for later retries.
+func (a *App) openOptionalMemory(cfg config.Config) *memoryRuntime {
+	runtime, err := openMemoryRuntime(context.Background(), cfg)
+	if err != nil {
+		message := "Memory unavailable; continuing without memory: " + err.Error()
+		fmt.Fprintln(os.Stderr, "warning: "+message)
+		if a.onStatus != nil {
+			a.onStatus(message)
+		}
+	}
+	return runtime
+}
+
 func openMemoryRuntime(ctx context.Context, cfg config.Config) (*memoryRuntime, error) {
+	ctx, cancel := context.WithTimeout(ctx, memoryInitializationTimeout)
+	defer cancel()
 	path := cfg.Memory.Path
 	if path == "" {
 		path = config.DefaultMemoryPath(cfg.WorkDir)

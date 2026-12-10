@@ -335,10 +335,7 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 		application.Sessions = session.NewManager(session.NewFileStore(cfg.Session.Dir), session.SessionID(cfg.Session.DefaultSession))
 	}
 	if cfg.Memory.Enabled {
-		application.memory, err = openMemoryRuntime(context.Background(), cfg)
-		if err != nil {
-			return nil, err
-		}
+		application.memory = application.openOptionalMemory(cfg)
 		registry.Register(tool.NewReadMemoryTool(application))
 	}
 	registry.Register(tool.NewReadObservationTool(application)) // legacy execution only; hidden from the model
@@ -618,11 +615,7 @@ func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) er
 	if memoryConfigurationChanged(a.Config, cfg) || (cfg.Memory.Enabled && updatedMemory == nil) {
 		updatedMemory = nil
 		if cfg.Memory.Enabled {
-			var err error
-			updatedMemory, err = openMemoryRuntime(context.Background(), cfg)
-			if err != nil {
-				return err
-			}
+			updatedMemory = a.openOptionalMemory(cfg)
 		}
 	}
 	defer func() {
