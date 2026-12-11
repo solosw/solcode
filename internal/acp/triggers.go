@@ -14,7 +14,7 @@ import (
 type sessionTriggerKey struct{}
 
 // ensureSessionTriggers is called by the serialized prompt path after slash
-// commands. Switching disk sessions detaches the old listener scope first.
+// commands. Switching disk sessions detaches the old mailbox attachment first.
 func (s *Server) ensureSessionTriggers(sess *acpSession) error {
 	if sess.application == nil {
 		return nil
@@ -59,6 +59,10 @@ func (s *Server) ensureSessionTriggers(sess *acpSession) error {
 	sess.triggerID = id
 	sess.triggerDetach = detach
 	sess.mu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
@@ -83,7 +87,11 @@ func (s *Server) sessionTriggerLoop(sess *acpSession) {
 		for {
 			sess.mu.Lock()
 			busy, closing, done := sess.prompting, sess.closing, sess.promptDone
+			attached := sess.triggerID == sess.persistID()
 			sess.mu.Unlock()
+			if !attached {
+				break
+			}
 			if closing {
 				return
 			}
@@ -95,27 +103,36 @@ func (s *Server) sessionTriggerLoop(sess *acpSession) {
 				}
 				continue
 			}
-			ctx, cancel := conversationContext(context.Background(), s.timeout)
-			if !sess.beginPrompt(ctx, cancel) {
-				cancel()
-				continue
-			}
 			event, ok := sess.application.NextSessionTrigger(sess.persistID(), sess.workDir)
 			if !ok {
-				sess.endPrompt()
 				break
+			}
+			ctx, cancel := conversationContext(context.Background(), s.timeout)
+			if !sess.beginPrompt(ctx, cancel) {
+				sess.application.FailSessionTrigger(event, nil)
+				cancel()
+				continue
 			}
 			if s.isV2() {
 				raw, _ := json.Marshal(ContentBlock{Type: "text", Text: event.Prompt})
 				sess.mu.Lock()
 				recordIndex := len(sess.v2Prompts)
-				record := v2PromptRecord{MessageID: fmt.Sprintf("user-%d", recordIndex+1), Content: []json.RawMessage{raw}}
-				err := sess.saveV2PromptsLocked(append(sess.v2Prompts, record))
+				record := v2PromptRecord{MessageID: "agent-message-" + event.ID, Content: []json.RawMessage{raw}}
+				for i, accepted := range sess.v2Prompts {
+					if accepted.MessageID == record.MessageID {
+						recordIndex, record = i, accepted
+						break
+					}
+				}
+				var err error
+				if recordIndex == len(sess.v2Prompts) {
+					err = sess.saveV2PromptsLocked(append(sess.v2Prompts, record))
+				}
 				sess.mu.Unlock()
 				if err != nil {
 					// RunSessionTrigger must not start a model if acceptance could not be saved.
 					sess.application.FailSessionTrigger(event, err)
-					sess.endPrompt()
+					s.finishV2Prompt(sess, "error", err)
 					log.Printf("trigger acceptance: %v", err)
 					break
 				}
@@ -124,7 +141,7 @@ func (s *Server) sessionTriggerLoop(sess *acpSession) {
 				s.emitV2State(sess.id, "running", "", nil)
 			} else {
 				s.emitText(sess, "user_message_chunk", event.Prompt)
-				s.emitUpdate(sess.id, SessionUpdate{SessionUpdate: "status_update", Message: "Running session trigger"})
+				s.emitUpdate(sess.id, SessionUpdate{SessionUpdate: "status_update", Message: "Reading queued agent messages"})
 			}
 			ctx = context.WithValue(ctx, sessionTriggerKey{}, event)
 			if err := s.runSessionPrompt(ctx, jsonrpcMessage{}, sess, event.Prompt, true); err != nil {

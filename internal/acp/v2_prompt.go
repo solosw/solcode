@@ -74,7 +74,7 @@ func (s *Server) prepareV2Prompt(ctx context.Context, msg jsonrpcMessage) (func(
 		return nil, s.conn.ReplyError(msg.ID, configErrorCode(err), err.Error())
 	}
 	cmd, slash := parseSlashCommand(prompt)
-	builtin := !inline && slash && isBuiltinSlashCommand(cmd.Name)
+	builtin := !inline && slash && isBuiltinSlashCommand(cmd.Name) && cmd.Name != "swarm"
 	if !inline && !builtin {
 		expanded, err := sess.expandSkillCommand(prompt)
 		if err != nil {

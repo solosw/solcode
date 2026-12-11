@@ -23,11 +23,12 @@ type FileStore struct {
 	sessions     *session.FileStore
 	forks        *session.FileStore
 	forkMessages *session.FileStore
+	mailbox      *session.FileStore
 }
 
 func NewFileStore(sessionDir string) *FileStore {
 	dir := filepath.Join(sessionDir, "subagents")
-	return &FileStore{dir: dir, sessions: session.NewFileStore(dir), forks: session.NewFileStore(filepath.Join(dir, "forks")), forkMessages: session.NewFileStore(filepath.Join(dir, "forks", "messages"))}
+	return &FileStore{dir: dir, sessions: session.NewFileStore(dir), forks: session.NewFileStore(filepath.Join(dir, "forks")), forkMessages: session.NewFileStore(filepath.Join(dir, "forks", "messages")), mailbox: session.NewFileStore(filepath.Join(dir, "mailbox"))}
 }
 
 func (s *FileStore) Load(ctx context.Context, id agent.AgentID) (*agent.Record, error) {
@@ -139,7 +140,7 @@ func (s *FileStore) ListParentMailboxes(ctx context.Context) ([]*agent.Record, e
 		}
 		var saved struct {
 			Subagent struct {
-				Config         struct{ ID agent.AgentID }
+				Config         agent.AgentConfig
 				Status         agent.AgentStatus
 				ParentRequests []agent.ParentRequest `json:"parent_requests"`
 				Archived       bool
@@ -159,7 +160,7 @@ func (s *FileStore) ListParentMailboxes(ctx context.Context) ([]*agent.Record, e
 		if mailbox.Status.ID != id || mailbox.Config.ID != id {
 			return nil, fmt.Errorf("agent metadata id mismatch")
 		}
-		records = append(records, &agent.Record{Status: mailbox.Status, ParentRequests: mailbox.ParentRequests, Archived: mailbox.Archived})
+		records = append(records, &agent.Record{Config: mailbox.Config, Status: mailbox.Status, ParentRequests: mailbox.ParentRequests, Archived: mailbox.Archived})
 	}
 	return records, nil
 }

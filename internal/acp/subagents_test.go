@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -18,6 +19,18 @@ import (
 	"github.com/solosw/solcode/internal/config"
 	"github.com/solosw/solcode/internal/tool"
 )
+
+// Test binaries also serve the native worker command used by App-created children.
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "--subagent-worker" {
+		if err := app.RunSubagentWorker(context.Background(), os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 func TestSubagentCapabilityNegotiation(t *testing.T) {
 	for _, tc := range []struct {
@@ -334,6 +347,16 @@ func TestACPSubagentDetachedLifecycle(t *testing.T) {
 	if err := json.Unmarshal(mustCall(t, client, MethodSessionNew, map[string]any{"cwd": t.TempDir()}), &created); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			for _, status := range client.server.getSession(created.SessionID).application.Coordinator.List() {
+				record, err := client.server.getSession(created.SessionID).application.Coordinator.Get(context.Background(), status.ID, agent.Scope{WorkDir: status.ProjectWorkDir()})
+				if err == nil {
+					t.Logf("child result: %+v", record.Result)
+				}
+			}
+		}
+	})
 	mustCall(t, client, MethodSessionPrompt, map[string]any{"sessionId": created.SessionID, "prompt": []map[string]string{{"type": "text", "text": "delegate"}}})
 	unblock()
 	waitFor(t, func() bool {

@@ -55,7 +55,9 @@ type ToolExecutor struct {
 	// list stays on the shared core prefix for prompt-cache stability across
 	// main and sub/task agents. Empty means unrestricted (subject to
 	// permissions / guardrail).
-	allowedTools map[string]bool
+	allowedTools   map[string]bool
+	parentExecutor func(context.Context, ToolCall, *tool.UseContext) ToolResult
+	readOnly       bool
 }
 
 // ToolGuardrail inspects a tool call before it runs. Implementations return an
@@ -145,16 +147,19 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 	if err := ctx.Err(); err != nil {
 		return ToolResult{Content: tool.ErrorResult(err.Error()), IsError: true}
 	}
+	if x.parentExecutor != nil && !localWorkerContextTool(call.Name) {
+		return x.parentExecutor(ctx, call, env.UseContext)
+	}
 	selected := x.registry.Find(call.Name)
 	if selected == nil {
 		content := tool.ErrorResult(fmt.Sprintf("tool not found: %s", call.Name))
 		return ToolResult{Content: content, IsError: true}
 	}
 
-	if selected.Name() == tool.SolAPIToolName && !tool.SolAPIHasSessionScope(env.UseContext) {
-		return ToolResult{Content: tool.ErrorResult("solapi is available only to the main agent in its current session"), IsError: true}
-	}
 	input := call.Input
+	if x.readOnly && selected.Name() != tool.BatchToolName && !childCoordinationTool(selected.Name(), input) && !selected.IsReadOnly(input) {
+		return ToolResult{Content: tool.ErrorResult("this agent role permits only read-only tools"), IsError: true}
+	}
 	if x.hooks != nil {
 		result, err := x.hooks.Run(ctx, hook.Event{
 			Name:      hook.EventPreToolUse,
@@ -175,6 +180,9 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 		}
 	}
 
+	if x.readOnly && selected.Name() != tool.BatchToolName && !childCoordinationTool(selected.Name(), input) && !selected.IsReadOnly(input) {
+		return ToolResult{Content: tool.ErrorResult("this agent role permits only read-only tools"), IsError: true}
+	}
 	if x.permissions != nil {
 		decision := x.permissions.Check(selected, input)
 		if !decision.Allowed {
@@ -186,7 +194,7 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 	// Runtime allowlist (sub/task AllowedTools). Checked after the global
 	// permission service so plan-mode / bypass still apply, but before
 	// validate/invoke. Schema on the wire is intentionally unaffected.
-	if len(x.allowedTools) > 0 && !x.allowedTools[call.Name] && selected.Name() != tool.AskParentToolName {
+	if len(x.allowedTools) > 0 && !x.allowedTools[call.Name] && !childCoordinationTool(selected.Name(), input) {
 		content := tool.ErrorResult(fmt.Sprintf(
 			"tool %q is not in this agent's allowed_tools (runtime permission; schema still lists the shared core set)",
 			call.Name,

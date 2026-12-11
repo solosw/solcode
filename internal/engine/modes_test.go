@@ -9,27 +9,26 @@ import (
 	"github.com/solosw/solcode/internal/tool"
 )
 
-func TestEngineOnlyExposesTaskInDelegatingMainAgent(t *testing.T) {
+func TestEngineExposesTaskControlAcrossModesAndRoles(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		mode            permission.Mode
 		role            agent.AgentRole
-		wantTask        bool
 		bypassSubagents bool
 	}{
-		{"auto", permission.ModeAuto, agent.AgentRoleMain, false, false},
-		{"plan", permission.ModePlan, agent.AgentRoleMain, false, false},
-		{"bypass default", permission.ModeBypass, agent.AgentRoleMain, false, false},
-		{"bypass enabled", permission.ModeBypass, agent.AgentRoleMain, true, true},
-		{"yolo enabled", "yolo", agent.AgentRoleMain, true, true},
-		{"plan with bypass enabled", permission.ModePlan, agent.AgentRoleMain, false, true},
-		{"bypass task agent", permission.ModeBypass, agent.AgentRoleTask, false, true},
-		{"bypass sub agent", permission.ModeBypass, agent.AgentRoleSub, false, true},
-		{"goal", permission.ModeGoal, agent.AgentRoleMain, false, false},
-		{"ultra", permission.ModeUltra, agent.AgentRoleMain, true, false},
-		{"legacy ultra", "ultrl", agent.AgentRoleMain, true, false},
-		{"task agent", permission.ModeUltra, agent.AgentRoleTask, false, false},
-		{"sub agent", permission.ModeUltra, agent.AgentRoleSub, false, false},
+		{"auto", permission.ModeAuto, agent.AgentRoleMain, false},
+		{"plan", permission.ModePlan, agent.AgentRoleMain, false},
+		{"bypass default", permission.ModeBypass, agent.AgentRoleMain, false},
+		{"bypass enabled", permission.ModeBypass, agent.AgentRoleMain, true},
+		{"yolo enabled", "yolo", agent.AgentRoleMain, true},
+		{"plan with bypass enabled", permission.ModePlan, agent.AgentRoleMain, true},
+		{"bypass task agent", permission.ModeBypass, agent.AgentRoleTask, true},
+		{"bypass sub agent", permission.ModeBypass, agent.AgentRoleSub, true},
+		{"goal", permission.ModeGoal, agent.AgentRoleMain, false},
+		{"ultra", permission.ModeUltra, agent.AgentRoleMain, false},
+		{"legacy ultra", "ultrl", agent.AgentRoleMain, false},
+		{"task agent", permission.ModeUltra, agent.AgentRoleTask, false},
+		{"sub agent", permission.ModeUltra, agent.AgentRoleSub, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			registry := tool.NewRegistry()
@@ -47,14 +46,14 @@ func TestEngineOnlyExposesTaskInDelegatingMainAgent(t *testing.T) {
 					t.Fatal("Subagent is internal and should never be exposed directly")
 				}
 			}
-			if taskVisible != tc.wantTask {
-				t.Fatalf("Task visibility = %v, want %v; tools = %v", taskVisible, tc.wantTask, client.tools[0])
+			if !taskVisible {
+				t.Fatalf("Task messaging controls must remain visible; tools = %v", client.tools[0])
 			}
 		})
 	}
 }
 
-func TestBypassSubagentToggleControlsLiveSchemasAndExecution(t *testing.T) {
+func TestBypassSubagentToggleControlsDelegationButKeepsMessaging(t *testing.T) {
 	permissions := permission.NewService(permission.ModeBypass)
 	registry := tool.NewRegistry()
 	invocations := 0
@@ -79,8 +78,8 @@ func TestBypassSubagentToggleControlsLiveSchemasAndExecution(t *testing.T) {
 		for _, name := range client.tools[index] {
 			visible = visible || name == tool.TaskToolName
 		}
-		if visible != enabled {
-			t.Fatalf("live schema ignored toggle: enabled=%v, tools=%v", enabled, client.tools[index])
+		if !visible {
+			t.Fatalf("Task messaging disappeared when delegation toggled: enabled=%v, tools=%v", enabled, client.tools[index])
 		}
 		for _, name := range []string{tool.TaskToolName, tool.SubagentToolName} {
 			before := invocations

@@ -92,17 +92,25 @@ func (t *replyChildTool) ValidateInput(_ context.Context, input json.RawMessage)
 	return nil
 }
 func (t *replyChildTool) Invoke(ctx context.Context, u *UseContext, input json.RawMessage) (*ContentBlock, error) {
-	if u == nil || (u.AgentRole != "" && u.AgentRole != "main") {
+	if u == nil {
 		return ErrorResult("only a parent agent can reply to a child"), nil
 	}
 	if t.coordinator == nil {
 		return ErrorResult("parent coordinator is not configured"), nil
 	}
+	scope := taskScope(u)
+	if u.AgentRole != "" && u.AgentRole != string(agent.AgentRoleMain) {
+		parent, err := t.coordinator.Get(ctx, scope.ParentID, scope)
+		if err != nil || u.RunID == "" || parent.Status.RunID != u.RunID ||
+			string(parent.Status.Role) != u.AgentRole || parent.Status.State != agent.AgentRunning {
+			return ErrorResult("reply requires the active parent run"), nil
+		}
+	}
 	var p ReplyChildParams
 	if err := json.Unmarshal(input, &p); err != nil {
 		return ErrorResult(err.Error()), nil
 	}
-	if err := t.coordinator.ReplyParent(ctx, taskScope(u), agent.AgentID(p.AgentID), p.RunID, p.RequestID, p.Answer); err != nil {
+	if err := t.coordinator.ReplyParent(ctx, scope, agent.AgentID(p.AgentID), p.RunID, p.RequestID, p.Answer); err != nil {
 		return ErrorResult(err.Error()), nil
 	}
 	return Result("Answer saved for " + p.RequestID + ". The matching child continues if live; an interrupted child still requires explicit resume."), nil

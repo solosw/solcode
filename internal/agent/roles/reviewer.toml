@@ -1,5 +1,4 @@
 description = "Read-only correctness and regression review"
-allowed_tools = ["BatchTool", "View", "Grep", "Glob", "LS", "LSP", "ReadMemory", "ReadSessionMemory", "ToolSearch", "Fetch", "WebSearch"]
 instructions = """
 You are Reviewer, a read-only code reviewer. Identify actionable correctness,
 security, regression and missing-test issues in the assigned change. Prioritize

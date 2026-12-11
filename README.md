@@ -195,7 +195,7 @@ await client.close();
 
 For remote access, configure an authenticated HTTPS reverse proxy and keep SolCode listening on loopback. Forward MCP session/protocol headers and SSE streams, and allow long-running responses.
 
-Tool discovery exposes execution tools such as files, Bash, search, LSP, enabled optional tools, BatchTool primitives, and tools from configured external MCP servers. Internal agent tools (`Task`, `Subagent`, `AskParent`, `ReplyChild`, `AskUser`, `AskUserQuestion`, `ModeSwitch`, `solapi`), built-in image model tools (`ImageGenerate`, `ImageEdit`), and legacy `ReadObservation` are excluded. The execution registry is filtered too: direct calls, aliases, ToolSearch and BatchTool cannot reach excluded tools. Each MCP session lazily creates its own App, permissions, transcript and Todo state; its work directory comes from the backend configuration. Tool calls use the same executor, hooks, validation and optional checkpoints as agent calls. Calls within one session are serialized, while different sessions can run concurrently.
+Tool discovery exposes execution tools such as files, Bash, search, LSP, enabled optional tools, BatchTool primitives, and tools from configured external MCP servers. Internal agent tools (`Task`, `Subagent`, `AskParent`, `ReplyChild`, `AskUser`, `AskUserQuestion`, `ModeSwitch`), built-in image model tools (`ImageGenerate`, `ImageEdit`), and legacy `ReadObservation` are excluded. The execution registry is filtered too: direct calls, aliases, ToolSearch and BatchTool cannot reach excluded tools. Each MCP session lazily creates its own App, permissions, transcript and Todo state; its work directory comes from the backend configuration. Tool calls use the same executor, hooks, validation and optional checkpoints as agent calls. Calls within one session are serialized, while different sessions can run concurrently.
 
 By default, all exported MCP tools (including forwarded third-party tools) advertise `readOnlyHint: true` and omit `destructiveHint`. Set `"agent_server": {"destructive_hint": true}` in settings to restore each tool's actual read-only and destructive hints. Restart the backend and refresh the client's tool list after changing this setting. These annotations only control discovery metadata; Bash, file writes and other tools retain their actual behavior, and clients may still apply their own approval policy.
 
@@ -205,37 +205,9 @@ The calling web application owns the conversation and model inference. MCP reque
 
 ### JavaScript tool calls and file viewing
 
-In BatchTool PTC, `tools.Name(input)` can call the enabled public built-in tools, including `Diff`, `LSP`, `CodeGraph`, `Task`, and `solapi`. Every child call still passes through the normal permissions, agent allowlists, and hooks. Nested BatchTool calls, MCP tools, and hidden legacy tools are excluded. Reads may run concurrently; other calls run sequentially.
+In BatchTool PTC, `tools.Name(input)` can call the enabled public built-in tools, including `Diff`, `LSP`, `CodeGraph`, and `Task`. Every child call still passes through the normal permissions, agent allowlists, and hooks. Nested BatchTool calls, MCP tools, and hidden legacy tools are excluded. Reads may run concurrently; other calls run sequentially.
 
 `View` reads either text or images from `path`. Text supports `offset` and `limit`; images are attached as vision content, including when called through PTC. Scripts receive the caption and `image_attached` flag, without image bytes in the JS result. `Patch`, `Wait`, and the separate `ViewImage` tool have been removed; Bash and Task still handle their own waiting.
-
-### Current-session JavaScript listeners
-
-`solapi` has three actions: `register`, `cancel`, and `history`. In `BatchTool` PTC, register a listener using the existing Goja JavaScript runtime:
-
-```js
-const listener = await tools.solapi({
-  action: "register",
-  code: `
-    let previous = null;
-    while (true) {
-      const value = sol.readText("events/build.json");
-      if (value !== null && value !== previous) {
-        previous = value;
-        sol.trigger("A build event arrived: " + value);
-      }
-      await sol.sleep(1000);
-    }
-  `
-});
-console.log(listener);
-```
-
-The listener continues while its live TUI or ACP session is idle, without calling the model. An event queues a new prompt in that same conversation; the host serializes it after any active turn. No CLI subprocess or Cron scheduler is involved. Listener JavaScript has only `sol.sleep(ms)`, `sol.readText(projectRelativePath)`, and `sol.trigger(prompt)`, with no `require`, `process`, network, tool access, session-ID parameter, or permission-setting API. `readText` is confined to regular files under the project directory (maximum 1 MiB), and returns `null` for a missing file. `sleep` accepts 25 ms to 24 hours. Register up to 16 listeners, with at most 64 queued prompts per live session.
-
-Use `await tools.solapi({action:"history",offset:0,limit:20})` to inspect recent listener and trigger records, newest first. Records report queued/running/completed/failed/cancelled states and are isolated by session and project; the latest 1,000 records are saved when session persistence is enabled.
-
-Use `await tools.solapi({action:"cancel"})` to interrupt the current run and stop that session’s listeners and pending prompts. A trigger that has already started is recorded as `completed` with `stop_reason: "manual_stop"`; queued triggers remain `cancelled`. This keeps the conversation history and does not affect another session. Existing tool permissions and hooks apply; only the main agent can call `solapi`. Closing the host or switching away from a session stops its listeners. Listener code is not automatically restarted after process exit; saved unfinished records appear as interrupted when reopened.
 
 ### Image generation / edit (optional)
 

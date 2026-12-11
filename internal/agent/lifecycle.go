@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -26,6 +27,7 @@ func cloneRecord(r *Record) (*Record, error) {
 	// These are execution-only inputs, excluded from persisted records.
 	out.Config.ParentContext = Snapshot{}
 	out.Config.RecoveryNote = ""
+	out.Config.messageWakeIDs = nil
 	// Message payloads are immutable; checkpoint updates replace whole messages.
 	out.Messages = slices.Clone(r.Messages)
 	out.MessageTimestamps = slices.Clone(r.MessageTimestamps)
@@ -88,7 +90,7 @@ func (c *Coordinator) save(ctx context.Context, r *Record) error {
 }
 
 func authorize(r *Record, scope Scope) error {
-	if filepath.Clean(r.Config.WorkDir) != filepath.Clean(scope.WorkDir) {
+	if filepath.Clean(r.Config.ProjectWorkDir()) != filepath.Clean(scope.WorkDir) {
 		return fmt.Errorf("agent %s is outside the current project/workdir scope", r.Status.ID)
 	}
 	return nil
@@ -138,8 +140,23 @@ func (c *Coordinator) start(ctx context.Context, cfg AgentConfig, resume bool) (
 	}
 	var fork Snapshot
 	if resume {
-		if err := authorize(r, Scope{cfg.ParentID, cfg.ParentSessionID, cfg.WorkDir}); err != nil {
+		if err := authorize(r, Scope{cfg.ParentID, cfg.ParentSessionID, cfg.ProjectWorkDir()}); err != nil {
 			return "", err
+		}
+		cfg.ProjectDir, cfg.WorkDir = r.Config.ProjectWorkDir(), r.Config.WorkDir
+		cfg.SwarmID, cfg.WorkspaceMode = r.Config.SwarmID, r.Config.WorkspaceMode
+		cfg.WorkspaceBranch, cfg.WorkspaceBaseCommit = r.Config.WorkspaceBranch, r.Config.WorkspaceBaseCommit
+		if cfg.WorkspaceMode == "" {
+			cfg.WorkspaceMode = WorkspaceShared
+		}
+		if cfg.SwarmID != "" {
+			info, statErr := os.Stat(cfg.WorkDir)
+			if statErr != nil {
+				return "", fmt.Errorf("restore agent workspace: %w", statErr)
+			}
+			if !info.IsDir() {
+				return "", fmt.Errorf("agent workspace is not a directory: %s", cfg.WorkDir)
+			}
 		}
 		if r.Archived {
 			return "", fmt.Errorf("agent %s is archived", cfg.ID)
@@ -230,6 +247,19 @@ func (c *Coordinator) start(ctx context.Context, cfg AgentConfig, resume bool) (
 		}
 		cfg.RecoveryNote = "Previous execution was interrupted with unknown tool outcomes; do not replay old operations. Follow the caller's reconciliation instructions."
 	}
+	if !resume {
+		if err := c.inheritWorkspace(ctx, &cfg); err != nil {
+			return "", err
+		}
+		prepare := c.workspacePreparer
+		if prepare == nil {
+			prepare = NewLocalWorkspacePreparer("")
+		}
+		cfg, err = prepare(ctx, cfg)
+		if err != nil {
+			return "", fmt.Errorf("prepare agent workspace: %w", err)
+		}
+	}
 	now := time.Now()
 	if n := len(r.Runs); n > 0 && (r.Runs[n-1].State == AgentRunning || r.Runs[n-1].State == AgentWaitingPermission || r.Runs[n-1].State == AgentWaitingParent) {
 		r.Runs[n-1].State = AgentInterrupted
@@ -253,8 +283,14 @@ func (c *Coordinator) start(ctx context.Context, cfg AgentConfig, resume bool) (
 	}
 	// Parent snapshots and previous permissions are never carried into a resume.
 	cfg.ParentContext = Snapshot{}
+	if !resume {
+		r.MessageRootID, r.MessageRootSessionID = cfg.ParentID, cfg.ParentSessionID
+		if parent, err := c.load(ctx, cfg.ParentID); err == nil && parent.Config.ProjectWorkDir() == cfg.ProjectWorkDir() {
+			r.MessageRootID, r.MessageRootSessionID = c.messageRootLocked(ctx, parent)
+		}
+	}
 	r.Config = cfg
-	r.Status = AgentStatus{AgentType: cfg.AgentType, ID: cfg.ID, RunID: cfg.RunID, ParentID: cfg.ParentID, ParentSessionID: cfg.ParentSessionID, WorkDir: cfg.WorkDir, Description: cfg.Description, Role: cfg.Role, State: AgentRunning, StartedAt: now}
+	r.Status = AgentStatus{AgentType: cfg.AgentType, ID: cfg.ID, RunID: cfg.RunID, ParentID: cfg.ParentID, ParentSessionID: cfg.ParentSessionID, WorkDir: cfg.WorkDir, ProjectDir: cfg.ProjectDir, SwarmID: cfg.SwarmID, WorkspaceMode: cfg.WorkspaceMode, WorkspaceBaseCommit: cfg.WorkspaceBaseCommit, Description: cfg.Description, Role: cfg.Role, State: AgentRunning, StartedAt: now}
 	r.Runs = append(r.Runs, RunRecord{ID: cfg.RunID, ParentID: cfg.ParentID, ParentSessionID: cfg.ParentSessionID, ExecutionID: cfg.ExecutionID, Attempt: cfg.Attempt, TaskID: cfg.TaskID, Description: cfg.Description, Model: cfg.Model, AllowedTools: append([]string(nil), cfg.AllowedTools...), State: AgentRunning, StartedAt: now})
 	r.UpdatedAt = now
 	if err := r.apply(Checkpoint{Snapshot: snapshot, Stage: "started"}, fork); err != nil {
@@ -394,6 +430,9 @@ func (c *Coordinator) execute(ctx context.Context, a *runningAgent, cfg AgentCon
 	c.mu.Unlock()
 	a.checkpointMu.Unlock()
 	c.emit(handler, event)
+	if event.Kind == EventCompleted {
+		c.scheduleMessagesAfterRun(cfg.ID, cfg.messageWakeIDs)
+	}
 }
 
 func (c *Coordinator) Get(ctx context.Context, id AgentID, scope Scope) (*Record, error) {

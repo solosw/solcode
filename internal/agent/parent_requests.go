@@ -27,7 +27,7 @@ type ParentRequest struct {
 }
 
 func ownsParent(status AgentStatus, scope Scope) bool {
-	return filepath.Clean(status.WorkDir) == filepath.Clean(scope.WorkDir) && status.ParentSessionID == scope.ParentSessionID && status.ParentID == scope.ParentID
+	return filepath.Clean(status.ProjectWorkDir()) == filepath.Clean(scope.WorkDir) && status.ParentSessionID == scope.ParentSessionID && status.ParentID == scope.ParentID
 }
 
 func (c *Coordinator) signalLocked() {

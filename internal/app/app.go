@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -35,15 +36,17 @@ import (
 )
 
 type App struct {
-	Config      config.Config
-	Client      *cpanthropic.Client
-	Tools       *tool.Registry
-	Hooks       *hook.Runtime
-	Permissions *permission.Service
-	Engine      *engine.Engine
-	Coordinator *agent.Coordinator
-	Sessions    *session.Manager
-	memory      *memoryRuntime
+	Config           config.Config
+	Client           *cpanthropic.Client
+	Tools            *tool.Registry
+	Hooks            *hook.Runtime
+	Permissions      *permission.Service
+	Engine           *engine.Engine
+	Coordinator      *agent.Coordinator
+	subagentRunner   *nativeSubagentRunner
+	subagentSettings atomic.Pointer[workerSettings]
+	Sessions         *session.Manager
+	memory           *memoryRuntime
 	// organizer is the optional local GGUF memory organizer (Letta archival writer).
 	organizer        *organizerRuntime
 	SkillRegistry    *skill.Registry
@@ -292,7 +295,7 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 	}
 	application.configureContextCompression(&engineCfg)
 	engineCfg.AskUserAutoSelect = application.askUserAutoSelect
-	engineCfg.SolAPI = application.handleSolAPI
+	application.configureAgentMessageEngine(&engineCfg)
 	// Snapshot todolist on every TodoWrite so mid-turn updates are not lost;
 	// turn-end recording still captures the final state plus pruned files.
 	engineCfg.OnTodosUpdated = application.recordTodoSessionMemory
@@ -301,7 +304,13 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 	if cfg.Session.Enabled && cfg.Session.Persist {
 		childStore = agentsession.NewFileStore(cfg.Session.Dir)
 	}
-	coordinator := agent.NewCoordinator(eng, childStore)
+	runner, err := application.newSubagentRunner()
+	if err != nil {
+		_ = application.Close()
+		return nil, fmt.Errorf("configure native subagent runner: %w", err)
+	}
+	application.subagentRunner = runner
+	coordinator := agent.NewCoordinator(runner, childStore)
 	coordinator.SetEventHandler(func(event agent.Event) {
 		// Confirm accepted starts before the runner can emit child content.
 		// Synchronous completions are still delivered by the calling tool.
@@ -323,7 +332,7 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 		MaxTotalResultRunes: cfg.Batch.MaxTotalResultRunes,
 		MaxReadRetries:      cfg.Batch.MaxReadRetries,
 	}, cfg.Batch.PTC.Enabled))
-	registry.Register(tool.NewModeSwitchToolWithGoal(application.SwitchMode, application.startGoalFlow), tool.NewSolAPITool())
+	registry.Register(tool.NewModeSwitchToolWithGoal(application.SwitchMode, application.startGoalFlow))
 	// When Jev is on, screen WebSearch hits against the search query itself.
 	if jev != nil && jev.decider != nil {
 		tool.ConfigureWebSearchScreening(registry, jev.decider, jev.routeConfidence())
@@ -352,6 +361,7 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 	}
 
 	startCodeGraphTool(registry)
+	application.configureAgentMessaging()
 	return application, nil
 }
 
@@ -479,6 +489,11 @@ func (a *App) Close() error {
 		a.Coordinator.Close()
 	}
 	var firstErr error
+	if a.subagentRunner != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		firstErr = a.subagentRunner.Close(ctx)
+		cancel()
+	}
 	if a.Sessions != nil {
 		if err := a.Sessions.ReleaseAll(); err != nil {
 			firstErr = err
@@ -599,9 +614,9 @@ func (a *App) SwitchModel(cfg config.Config) error {
 	ec.TerminalRunner = a.terminalRunner
 	ec.OnTodosUpdated = a.recordTodoSessionMemory
 	ec.AskUserAutoSelect = a.askUserAutoSelect
-	ec.SolAPI = a.handleSolAPI
+	a.configureAgentMessageEngine(&ec)
 	a.Engine.UpdateConfig(ec)
-	return nil
+	return a.refreshSubagentWorkerSettings()
 }
 
 func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) error {
@@ -657,7 +672,7 @@ func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) er
 	a.lspManager = lspManager
 	a.ChangeGraph = graphStore
 	subagent := tool.NewSubagentTool(a.Coordinator)
-	registry.Register(tool.NewAskParentTool(a.Coordinator), tool.NewReplyChildTool(a.Coordinator), tool.NewSolAPITool())
+	registry.Register(tool.NewAskParentTool(a.Coordinator), tool.NewReplyChildTool(a.Coordinator))
 	registry.Register(subagent, tool.NewTaskToolWithSubagent(subagent), tool.NewBatchToolWithPTC(tool.BatchLimits{
 		MaxOperations:       cfg.Batch.MaxOperations,
 		MaxParallel:         cfg.Batch.MaxParallel,
@@ -698,11 +713,11 @@ func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) er
 	engineCfg.ShouldInjectWorkingSet = jev.shouldInjectWorkingSet()
 	engineCfg.Guardrail = jev.guardrail()
 	engineCfg.AskUserAutoSelect = a.askUserAutoSelect
-	engineCfg.SolAPI = a.handleSolAPI
+	a.configureAgentMessageEngine(&engineCfg)
 	engineCfg.OnTodosUpdated = a.recordTodoSessionMemory
 	a.Engine.UpdateConfig(engineCfg)
 	startCodeGraphTool(registry)
-	return nil
+	return a.refreshSubagentWorkerSettings()
 }
 
 func (a *App) CheckMCPServer(server config.MCPServerConfig, mcpFactory mcp.ClientFactory) error {
@@ -836,16 +851,21 @@ func (a *App) runPrompt(ctx context.Context, sessionID, prompt, workDir string, 
 	if workDir == "" {
 		workDir = a.Config.WorkDir
 	}
+	ctx, prompt, err := PrepareSwarmPrompt(ctx, prompt, workDir)
+	if err != nil {
+		return agent.AgentResult{}, err
+	}
 	if maxTurns <= 0 {
 		maxTurns = a.Config.MaxTurns
 	}
 	cfg := agent.AgentConfig{
-		ID:           agent.AgentID("main"),
-		Role:         agent.AgentRoleMain,
-		WorkDir:      workDir,
-		Prompt:       prompt,
-		AllowedTools: []string{},
-		MaxTurns:     maxTurns,
+		ID:              agent.AgentID("main"),
+		ParentSessionID: sessionID,
+		Role:            agent.AgentRoleMain,
+		WorkDir:         workDir,
+		Prompt:          prompt,
+		AllowedTools:    []string{},
+		MaxTurns:        maxTurns,
 	}
 	projectMemory, err := a.projectMemoryContext(ctx, workDir)
 	if err != nil {
@@ -875,6 +895,10 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 	}
 	if workDir == "" {
 		workDir = a.Config.WorkDir
+	}
+	ctx, prompt, err := PrepareSwarmPrompt(ctx, prompt, workDir)
+	if err != nil {
+		return agent.AgentResult{}, err
 	}
 	if maxTurns <= 0 {
 		maxTurns = a.Config.MaxTurns
@@ -925,12 +949,13 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 		return agent.AgentResult{}, fmt.Errorf("retrieve memory: %w", err)
 	}
 	cfg := agent.AgentConfig{
-		ID:           agent.AgentID(sessionID),
-		Role:         agent.AgentRoleMain,
-		WorkDir:      workDir,
-		Prompt:       prompt,
-		AllowedTools: []string{},
-		MaxTurns:     maxTurns,
+		ID:              agent.AgentID(sessionID),
+		ParentSessionID: sessionID,
+		Role:            agent.AgentRoleMain,
+		WorkDir:         workDir,
+		Prompt:          prompt,
+		AllowedTools:    []string{},
+		MaxTurns:        maxTurns,
 	}
 	projectKnowledge := a.projectKnowledgeForRequest(ctx, current, prompt)
 	if a.Config.Checkpoint.Enabled {
@@ -943,9 +968,14 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 	}
 	result := a.runMainAgentWithHistory(ctx, func() engine.RunResult {
 		promptIndex := len(current.Messages)
+		savedPromptIndex := agentMessagePromptIndex(ctx, current.Messages)
+		if savedPromptIndex >= 0 {
+			promptIndex = savedPromptIndex
+		}
 		return a.Engine.RunWithHistory(ctx, engine.RunRequest{
 			AgentConfig: cfg,
 			SessionID:   sessionID,
+			SkipPrompt:  savedPromptIndex >= 0,
 			Messages:    current.CopyMessages(),
 			Compression: current.Compression,
 			Checkpoint: func(cp agent.Checkpoint) error {

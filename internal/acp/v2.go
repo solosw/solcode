@@ -138,7 +138,10 @@ func (s *Server) handleV2Resume(ctx context.Context, msg jsonrpcMessage) error {
 		return s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
 	}
 	s.emitV2State(sess.id, "idle", "", nil)
-	return s.conn.Reply(msg.ID, v2SessionResult{ConfigOptions: v2ConfigOptions(sess.configOptions()), AvailableCommands: s.v2Commands(sess)})
+	if err := s.conn.Reply(msg.ID, v2SessionResult{ConfigOptions: v2ConfigOptions(sess.configOptions()), AvailableCommands: s.v2Commands(sess)}); err != nil {
+		return err
+	}
+	return s.ensureSessionTriggers(sess)
 }
 
 func (s *Server) handleV2Close(msg jsonrpcMessage) error {

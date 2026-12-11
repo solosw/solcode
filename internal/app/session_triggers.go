@@ -3,67 +3,58 @@ package app
 import (
 	"context"
 	"fmt"
+	"log"
+	"path/filepath"
 	"sync"
 
 	"github.com/solosw/solcode/internal/agent"
-	"github.com/solosw/solcode/internal/tool"
 	"github.com/solosw/solcode/internal/trigger"
 )
 
-type triggerScopeKey struct{}
 type sessionTriggerState struct {
-	runtime *trigger.Runtime
-	notify  func()
-	cancel  context.CancelFunc
+	notify     func()
+	cancel     context.CancelFunc
+	parentID   agent.AgentID
+	attachment uint64
+	claimed    string
+	paused     bool
 }
 
-func triggerKey(id, dir string) string { return id + "\x00" + dir }
+func triggerKey(id, dir string) string { return id + "\x00" + filepath.Clean(dir) }
 
-func (a *App) triggerStateLocked(id, dir string) (*sessionTriggerState, error) {
+func (a *App) triggerStateLocked(id, dir string) *sessionTriggerState {
 	key := triggerKey(id, dir)
 	if state := a.triggerSessions[key]; state != nil {
-		return state, nil
+		return state
 	}
-	storeDir := ""
-	if a.Sessions != nil {
-		storeDir = a.Config.Session.Dir
-	}
-	state := &sessionTriggerState{}
-	runtime, err := trigger.New(id, dir, storeDir, func() {
-		a.triggerMu.Lock()
-		notify := state.notify
-		a.triggerMu.Unlock()
-		if notify != nil {
-			notify()
-		}
-	})
-	if err != nil {
-		return nil, err
-	}
-	state.runtime = runtime
+	state := &sessionTriggerState{parentID: agent.AgentID(id)}
 	if a.triggerSessions == nil {
 		a.triggerSessions = map[string]*sessionTriggerState{}
 	}
 	a.triggerSessions[key] = state
-	return state, nil
+	return state
 }
 
-// AttachSessionTriggers connects the current live host to its session's listener
-// queue. notify must return promptly; the host drains only when it is idle.
+// AttachSessionTriggers attaches one host to the durable agent mailbox. The host
+// receives a wake hint and drains the mailbox only on its serialized prompt loop.
 func (a *App) AttachSessionTriggers(id, dir string, notify func()) (func(), error) {
-	a.triggerMu.Lock()
-	state, err := a.triggerStateLocked(id, dir)
-	if err != nil {
-		a.triggerMu.Unlock()
-		return nil, err
+	if id == "" || dir == "" {
+		return nil, fmt.Errorf("session id and project directory are required")
 	}
-	state.notify = notify
+	a.triggerMu.Lock()
+	state := a.triggerStateLocked(id, dir)
+	state.attachment++
+	attachment := state.attachment
+	state.notify, state.paused = notify, false
 	a.triggerMu.Unlock()
+	if notify != nil {
+		notify()
+	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			a.triggerMu.Lock()
-			if a.triggerSessions[triggerKey(id, dir)] != state {
+			if a.triggerSessions[triggerKey(id, dir)] != state || state.attachment != attachment {
 				a.triggerMu.Unlock()
 				return
 			}
@@ -74,7 +65,6 @@ func (a *App) AttachSessionTriggers(id, dir string, notify func()) (func(), erro
 			if cancel != nil {
 				cancel()
 			}
-			state.runtime.Close()
 		})
 	}, nil
 }
@@ -82,23 +72,22 @@ func (a *App) AttachSessionTriggers(id, dir string, notify func()) (func(), erro
 func (a *App) bindSessionTriggers(ctx context.Context, id, dir string) (context.Context, func(), error) {
 	ctx, cancel := context.WithCancel(ctx)
 	a.triggerMu.Lock()
-	state, err := a.triggerStateLocked(id, dir)
-	if err != nil {
-		a.triggerMu.Unlock()
-		cancel()
-		return ctx, func() {}, err
-	}
+	state := a.triggerStateLocked(id, dir)
 	if state.cancel != nil {
 		a.triggerMu.Unlock()
 		cancel()
 		return ctx, func() {}, fmt.Errorf("session is already running")
 	}
-	state.cancel = cancel
+	state.cancel, state.paused = cancel, false
 	a.triggerMu.Unlock()
-	return context.WithValue(ctx, triggerScopeKey{}, state), func() {
+	return ctx, func() {
+		cancelled := ctx.Err() != nil
 		cancel()
 		a.triggerMu.Lock()
 		state.cancel = nil
+		if cancelled {
+			state.paused = true
+		}
 		notify := state.notify
 		a.triggerMu.Unlock()
 		if notify != nil {
@@ -107,100 +96,98 @@ func (a *App) bindSessionTriggers(ctx context.Context, id, dir string) (context.
 	}, nil
 }
 
-func (a *App) handleSolAPI(ctx context.Context, id, dir string, req tool.SolAPIRequest) (any, error) {
-	state, _ := ctx.Value(triggerScopeKey{}).(*sessionTriggerState)
-	a.triggerMu.Lock()
-	current := a.triggerSessions[triggerKey(id, dir)]
-	notify := false
-	if state != nil {
-		notify = state.notify != nil
-	}
-	a.triggerMu.Unlock()
-	if state == nil || current != state {
-		return nil, fmt.Errorf("solapi is outside the current session")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	switch req.Action {
-	case "register":
-		if !notify {
-			return nil, fmt.Errorf("this host cannot wake idle sessions")
-		}
-		return state.runtime.Register(ctx, req.Code)
-	case "history":
-		limit := req.Limit
-		if limit == 0 {
-			limit = 20
-		}
-		records, total := state.runtime.History(req.Offset, limit)
-		return map[string]any{"records": records, "total": total, "offset": req.Offset, "next_offset": min(total, req.Offset+len(records))}, nil
-	case "cancel":
-		return map[string]any{"cancelled": true}, a.CancelSessionTriggers(id, dir)
-	default:
-		return nil, fmt.Errorf("unknown solapi action")
-	}
-}
-
-// CancelSessionTriggers stops only the selected session and keeps its transcript.
+// CancelSessionTriggers stops the active run without acknowledging queued mail.
+// A new user run, attachment or message can wake the session again.
 func (a *App) CancelSessionTriggers(id, dir string) error {
 	a.triggerMu.Lock()
 	state := a.triggerSessions[triggerKey(id, dir)]
 	var cancel context.CancelFunc
 	if state != nil {
+		state.paused = true
+		state.claimed = ""
 		cancel = state.cancel
 	}
 	a.triggerMu.Unlock()
-	if state == nil {
-		return nil
+	if cancel != nil {
+		cancel()
 	}
-	return state.runtime.CancelRun(cancel)
+	return nil
 }
 
 func (a *App) NextSessionTrigger(id, dir string) (trigger.Event, bool) {
 	a.triggerMu.Lock()
 	state := a.triggerSessions[triggerKey(id, dir)]
-	a.triggerMu.Unlock()
-	if state == nil {
+	if state == nil || state.paused || state.claimed != "" || state.cancel != nil || a.Coordinator == nil {
+		a.triggerMu.Unlock()
 		return trigger.Event{}, false
 	}
-	return state.runtime.Next()
+	scope := agent.Scope{ParentID: state.parentID, ParentSessionID: id, WorkDir: dir}
+	a.triggerMu.Unlock()
+	pending, err := a.Coordinator.ParentMessages(context.Background(), scope)
+	if err != nil {
+		log.Printf("read session agent mailbox: %v", err)
+		return trigger.Event{}, false
+	}
+	if len(pending) == 0 {
+		return trigger.Event{}, false
+	}
+	message := pending[0]
+	a.triggerMu.Lock()
+	defer a.triggerMu.Unlock()
+	if a.triggerSessions[triggerKey(id, dir)] != state || state.paused || state.claimed != "" || state.cancel != nil {
+		return trigger.Event{}, false
+	}
+	state.claimed = message.ID
+	return trigger.Event{ID: message.ID, SessionID: id, WorkDir: dir, Prompt: message.ContextText()}, true
 }
 
-func (a *App) RunSessionTrigger(ctx context.Context, event trigger.Event, maxTurns int) (agent.AgentResult, error) {
+func (a *App) RunSessionTrigger(ctx context.Context, event trigger.Event, maxTurns int) (result agent.AgentResult, err error) {
 	a.triggerMu.Lock()
 	state := a.triggerSessions[triggerKey(event.SessionID, event.WorkDir)]
+	if state == nil || state.claimed != event.ID {
+		a.triggerMu.Unlock()
+		return result, fmt.Errorf("agent message wake is no longer attached")
+	}
+	scope := agent.Scope{ParentID: state.parentID, ParentSessionID: event.SessionID, WorkDir: event.WorkDir}
 	a.triggerMu.Unlock()
-	if state == nil {
-		return agent.AgentResult{}, fmt.Errorf("trigger session is closed")
+	defer func() {
+		a.triggerMu.Lock()
+		if state.claimed == event.ID {
+			state.claimed = ""
+		}
+		if err != nil || result.Error != "" || ctx.Err() != nil {
+			state.paused = true
+		}
+		a.triggerMu.Unlock()
+	}()
+	pending, err := a.Coordinator.ParentMessages(ctx, scope)
+	if err != nil {
+		return result, err
 	}
-	if err := state.runtime.Mark(event, "running", nil); err != nil {
-		return agent.AgentResult{}, err
+	for _, message := range pending {
+		if message.ID == event.ID {
+			if event.Prompt != message.ContextText() {
+				return result, fmt.Errorf("agent message wake content does not match its mailbox envelope")
+			}
+			ctx = context.WithValue(ctx, agentMessagePromptKey{}, event.Prompt)
+			return a.RunPromptWithSession(ctx, event.SessionID, event.Prompt, event.WorkDir, maxTurns)
+		}
 	}
-	result, err := a.RunPromptWithSession(ctx, event.SessionID, event.Prompt, event.WorkDir, maxTurns)
-	status := "completed"
-	cause := err
-	if cause == nil && result.Error != "" {
-		cause = fmt.Errorf("%s", result.Error)
-	}
-	if cause != nil {
-		status = "failed"
-	}
-	if ctx.Err() != nil || result.Error == context.Canceled.Error() {
-		status = "cancelled"
-	}
-	if historyErr := state.runtime.Mark(event, status, cause); err == nil && historyErr != nil && historyErr != context.Canceled {
-		err = historyErr
-	}
-	return result, err
+	// Another serialized owner may have already checkpointed and acknowledged it.
+	return result, nil
 }
 
 func (a *App) FailSessionTrigger(event trigger.Event, cause error) {
 	a.triggerMu.Lock()
-	state := a.triggerSessions[triggerKey(event.SessionID, event.WorkDir)]
+	if state := a.triggerSessions[triggerKey(event.SessionID, event.WorkDir)]; state != nil {
+		if state.claimed == event.ID {
+			state.claimed = ""
+		}
+		state.paused = cause != nil
+	}
 	a.triggerMu.Unlock()
-	if state != nil {
-		_ = state.runtime.Mark(event, "failed", cause)
+	if cause != nil && a.onStatus != nil {
+		a.onStatus(fmt.Sprintf("Agent message wake failed: %v", cause))
 	}
 }
 
@@ -208,14 +195,15 @@ func (a *App) closeSessionTriggers() {
 	a.triggerMu.Lock()
 	states := a.triggerSessions
 	a.triggerSessions = nil
+	var cancels []context.CancelFunc
 	for _, state := range states {
 		state.notify = nil
 		if state.cancel != nil {
-			state.cancel()
+			cancels = append(cancels, state.cancel)
 		}
 	}
 	a.triggerMu.Unlock()
-	for _, state := range states {
-		state.runtime.Close()
+	for _, cancel := range cancels {
+		cancel()
 	}
 }

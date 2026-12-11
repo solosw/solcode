@@ -216,6 +216,11 @@ func (p *mailboxJSON) field(mode mailboxJSONMode) (string, mailboxJSONMode) {
 			}
 		}
 	case mailboxConfig:
+		for _, name := range []string{"ParentID", "ParentSessionID", "WorkDir", "project_dir", "swarm_id", "workspace_mode"} {
+			if strings.EqualFold(key, name) {
+				return name, mailboxRaw
+			}
+		}
 		if p.replay {
 			for _, name := range []string{"ParentID", "ParentSessionID", "Description", "WorkDir"} {
 				if strings.EqualFold(key, name) {

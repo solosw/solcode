@@ -190,9 +190,15 @@ func (h *Handler) newServer(r *http.Request) *mcp.Server {
 	if h.closed {
 		return nil
 	}
+	activity, _ := r.Context().Value(requestActivityKey{}).(*requestActivity)
+	// The SDK also calls this lookup during protocol-header validation. Reuse
+	// the request owner so repeated lookups cannot overwrite its activity count.
+	if activity != nil && activity.client != nil {
+		return activity.client.server
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &client{owner: h, ctx: ctx, cancel: cancel, schemas: map[string]string{}}
-	if activity, ok := r.Context().Value(requestActivityKey{}).(*requestActivity); ok {
+	if activity != nil {
 		activity.client = c
 		c.activeRequests++
 	}

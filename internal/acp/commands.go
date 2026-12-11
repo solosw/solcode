@@ -85,6 +85,7 @@ func slashHelpText() string {
 		"/mcp — browse MCP servers and toggle enabled/disabled",
 		"/proxy [url|on|off|clear] — show or set HTTP(S) proxy",
 		"/goal [description] — work from goal.md until complete",
+		"/swarm <task> — coordinate agents in separate workspaces",
 		"/workflows — list loaded workflows",
 	}, "\n")
 }
@@ -226,6 +227,9 @@ func (s *Server) handleSlashCommand(ctx context.Context, sess *acpSession, input
 			s.emitText(sess, "agent_message_chunk", "Goal run finished.")
 		}
 		return true, stopReasonFromResult(ctx, result.Error), nil
+	case "swarm":
+		// This command needs the regular prompt loop and its session persistence.
+		return false, "", nil
 	case "workflows":
 		s.emitText(sess, "agent_message_chunk", slashWorkflowsText(sess))
 		return true, StopReasonEndTurn, nil
@@ -242,7 +246,7 @@ func isBuiltinSlashCommand(name string) bool {
 	switch name {
 	case "help", "status", "clear", "model", "provider", "effort", "sessions", "compact",
 		"checkpoints", "checkpoint-name", "rewind", "memory",
-		"fix-session", "new-session", "skills", "mcp", "proxy", "goal", "workflows",
+		"fix-session", "new-session", "skills", "mcp", "proxy", "goal", "swarm", "workflows",
 		"workflow", "workflow-edit", "web-ui":
 		return true
 	default:

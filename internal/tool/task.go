@@ -19,6 +19,8 @@ const taskMaxRetries = 5
 type TaskParams struct {
 	AgentType               string `json:"agent_type,omitempty"`
 	Action                  string `json:"action,omitempty"`
+	Message                 string `json:"message,omitempty"`
+	MessageID               string `json:"message_id,omitempty"`
 	RunID                   string `json:"run_id,omitempty"`
 	TimeoutMS               int    `json:"timeout_ms,omitempty"`
 	HistoryKind             string `json:"history_kind,omitempty"`
@@ -78,6 +80,7 @@ func NewTaskToolWithSubagent(subagent Tool) Tool {
 func (t *taskTool) Name() string { return TaskToolName }
 func (t *taskTool) Description() string {
 	return `Manages reusable sub-agents. Explicit spawn/resume submit one run asynchronously and return agent_id/run_id after durable start, not its result. Use wait when the next step depends on that result; otherwise continue independent work. Available in bypass for explorer/worker/reviewer only when permissions.bypass_subagents is enabled (default false), and in ultra for configured custom roles too.
+action=send queues a durable direct message to agent_id; a child may use agent_id=parent. Sender identity is supplied by the host. Same-project siblings from the same creation parent/session can communicate; swarm messages remain inside their group. message_id makes identical retries idempotent. A running recipient reads messages at its next model boundary; an idle recipient resumes its saved conversation through the host scheduler. Sending is not task completion. Use history_kind=mailbox for envelopes and receipts; history_kind=messages remains the model transcript.
 spawn/resume are asynchronous even when host background scheduling is disabled; run_in_background is not needed. A child continues after the submitting tool returns or its parent finishes a normal turn, until it finishes, is explicitly cancelled, or the app closes. While children run, the host parks the parent and wakes its single model loop on child questions or completion (no model polling). Children use AskParent for missing information; answer with ReplyChild. Task action=questions lists your pending requests. wait also returns promptly for a pending parent question so you can answer before waiting again. Do not poll, relaunch the run, or assume success from its submission receipt. wait accepts agent_id, optional run_id and timeout_ms (default 30000, max 300000); expiry only stops waiting, not the child.
 For compatibility, omitted action or action=run waits for results and supports a single prompt or tasks with dependency edges. Use this run/task-graph path for depends_on; spawn/resume do not accept tasks. Only the legacy run/task-graph path uses host background yielding (run_in_background=true or the configured foreground interval). Independent tasks run in parallel; dependency chains run serially by level. Models are selected only by user configuration (subagents.model or role TOML), not by tool arguments.
 agent_type selects a role (default worker for new agents); agent_id identifies one independent persistent instance. Multiple instances can share a role. Use action=spawn to create a reusable child, or action=resume with agent_id to continue it. Children are shared by sessions in the same project working directory (including across restarts when session persistence is enabled). For compatibility, omitted action or action=run creates a child without agent_id and resumes one with agent_id. Task results include agent_id and run_id. A busy, archived, foreign or unknown id is an error, never a replacement agent. Use action=list/status/history/wait/cancel/archive/questions to manage children without launching a model request. fork_context=full (default), none, last_n, or working_set only applies at creation. Full inherits completed parent context; above 80% of child capacity it is windowed to about 40%, preserving tool exchanges; existing agent history is always reused. Current permissions apply on resume, and allowed_tools can narrow but never expand the original ceiling. After a crash with unconfirmed tool outcomes, inspect history and reconcile external state before explicitly acknowledging the interruption.
@@ -103,10 +106,12 @@ func (t *taskTool) InputSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": agentReuseSchema(map[string]any{
-			"action":            map[string]any{"type": "string", "enum": []string{"spawn", "resume", "run", "list", "status", "history", "wait", "cancel", "archive", "questions"}, "description": "spawn asynchronously creates one child; resume asynchronously starts a new run on agent_id. Both return immediately after durable start. wait explicitly waits for a bounded duration without cancelling on timeout. Default/legacy run waits for results and infers creation/resumption from agent_id; use run for tasks/dependency graphs. list shows all children in the current project working directory, across sessions. questions lists pending AskParent requests for the owning parent session. Management actions do not call a model."},
-			"run_id":            map[string]any{"type": "string", "description": "Specific run for wait/cancel; omit to target the current run. Use the submission receipt to avoid racing a later resume."},
+			"action":            map[string]any{"type": "string", "enum": []string{"spawn", "resume", "run", "list", "status", "history", "wait", "cancel", "archive", "questions", "send"}, "description": "spawn asynchronously creates one child; resume asynchronously starts a new run on agent_id. Both return immediately after durable start. wait explicitly waits for a bounded duration without cancelling on timeout. Default/legacy run waits for results and infers creation/resumption from agent_id; use run for tasks/dependency graphs. list shows all children in the current project working directory, across sessions. questions lists pending AskParent requests for the owning parent session. Management actions do not call a model."},
+			"message":           map[string]any{"type": "string", "description": "Text for action=send, maximum 64000 bytes. Queued durably; acceptance is not task completion."},
+			"message_id":        map[string]any{"type": "string", "description": "Optional idempotency id for send. Omit for a host-generated id; an identical retry returns the original receipt."},
+			"run_id":            map[string]any{"type": "string", "description": "Specific run for wait/cancel, or optional active recipient run for send. A stale or cancelled send target is rejected. Omit on send to queue across normal completion and idle continuation."},
 			"timeout_ms":        map[string]any{"type": "integer", "minimum": 1, "maximum": 300000, "description": "Explicit wait duration (default 30000ms). Expiry returns timed_out=true without cancelling the agent."},
-			"history_kind":      map[string]any{"type": "string", "enum": []string{"messages", "runs", "events"}, "description": "History stream to page (default messages); offset and limit apply to this stream."},
+			"history_kind":      map[string]any{"type": "string", "enum": []string{"messages", "runs", "events", "mailbox"}, "description": "History stream to page (default messages is the model transcript); mailbox contains direct agent messages and delivery receipts. offset and limit apply to this stream."},
 			"offset":            map[string]any{"type": "integer", "minimum": 0, "description": "History message offset (default 0)"},
 			"limit":             map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "History page size (default 20)"},
 			"run_in_background": map[string]any{"type": "boolean", "description": "Legacy run/task-graph scheduling hint: yield immediately when host background scheduling is enabled. Not needed for spawn/resume; ignored for lifecycle/management actions including wait."},
@@ -119,17 +124,17 @@ func (t *taskTool) InputSchema() map[string]any {
 		}),
 	}
 }
-func (t *taskTool) IsDestructive(_ json.RawMessage) bool     { return false }
-func (t *taskTool) IsReadOnly(_ json.RawMessage) bool        { return false }
+func (t *taskTool) IsDestructive(_ json.RawMessage) bool { return false }
+func (t *taskTool) IsReadOnly(input json.RawMessage) bool {
+	var params TaskParams
+	return json.Unmarshal(input, &params) == nil && params.Action == "history" && params.HistoryKind == "mailbox"
+}
 func (t *taskTool) IsConcurrencySafe(_ json.RawMessage) bool { return false }
 
 func (t *taskTool) Invoke(ctx context.Context, uctx *UseContext, input json.RawMessage) (*ContentBlock, error) {
 	var params TaskParams
 	if err := json.Unmarshal(input, &params); err != nil {
 		return ErrorResult("invalid parameters: " + err.Error()), nil
-	}
-	if uctx != nil && uctx.AgentRole != "" && uctx.AgentRole != "main" {
-		return ErrorResult("nested Task calls are not allowed"), nil
 	}
 	if uctx != nil && uctx.PermissionMode == "bypass" {
 		if err := CheckBypassAgentTypes(input); err != nil {
@@ -139,7 +144,7 @@ func (t *taskTool) Invoke(ctx context.Context, uctx *UseContext, input json.RawM
 	params.AgentID = strings.TrimSpace(params.AgentID)
 	switch params.Action {
 	case "", "run", "spawn", "resume":
-	case "list", "status", "history", "wait", "cancel", "archive", "questions":
+	case "list", "status", "history", "wait", "cancel", "archive", "questions", "send":
 		return t.manage(ctx, uctx, params)
 	default:
 		return ErrorResult("unknown Task action: " + params.Action), nil

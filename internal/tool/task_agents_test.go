@@ -290,12 +290,12 @@ func TestTaskDependencyOnSameAgentDoesNotDuplicatePriorResult(t *testing.T) {
 	}
 }
 
-func TestTaskRejectsNestedAndKeepsCoreSchema(t *testing.T) {
-	task := tool.NewTaskTool(agent.NewCoordinator(&reusableRunner{}))
+func TestTaskNestedListKeepsCoreSchema(t *testing.T) {
+	coordinator := agent.NewCoordinator(&reusableRunner{})
+	t.Cleanup(coordinator.Close)
+	task := tool.NewTaskTool(coordinator)
 	result := invokeTask(t, task, &tool.UseContext{AgentRole: "task"}, map[string]any{"action": "list"})
-	if !result.IsError {
-		t.Fatal("nested Task accepted")
-	}
+	requireTask(t, result)
 	properties := task.InputSchema()["properties"].(map[string]any)
 	for _, name := range []string{"agent_id", "fork_context", "action", "tasks", "run_in_background"} {
 		if properties[name] == nil {

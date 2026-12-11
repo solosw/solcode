@@ -105,8 +105,13 @@ type Config struct {
 	// OnTodosUpdated records a session-memory todolist snapshot after each
 	// successful TodoWrite. Nil keeps TodoWrite persistence-only.
 	OnTodosUpdated func(ctx context.Context, sessionID, workDir string, todos []tool.TodoItem)
-	SolAPI         func(ctx context.Context, sessionID, workDir string, request tool.SolAPIRequest) (any, error)
 	QueuedPrompts  func() []string
+	// ParentToolExecutor delegates worker tools before local execution side effects.
+	ParentToolExecutor   func(context.Context, ToolCall, *tool.UseContext) ToolResult
+	PendingAgentMessages func(context.Context, agent.AgentConfig) ([]agent.Message, error)
+	AckAgentMessages     func(context.Context, agent.AgentConfig, []string) error
+	// AgentEventSource supplies push-driven parent events to native workers.
+	AgentEventSource tool.AgentEventSource
 	// Background scheduling applies only to main-agent Bash/Task calls.
 	BackgroundTasksEnabled bool
 	BackgroundYieldAfter   time.Duration
@@ -290,6 +295,13 @@ func (e *Engine) Run(ctx context.Context, cfg agent.AgentConfig) agent.AgentResu
 }
 
 func (e *Engine) RunWithHistory(ctx context.Context, req RunRequest) RunResult {
+	if req.AgentConfig.Role == "" || req.AgentConfig.Role == agent.AgentRoleMain {
+		if group, ok := agent.SwarmFromContext(ctx); ok {
+			req.AgentConfig.ProjectDir = group.ProjectDir
+			req.AgentConfig.SwarmID = group.ID
+			req.AgentConfig.WorkspaceMode = group.WorkspaceMode
+		}
+	}
 	e = e.forRun()
 	if e.config.Client == nil && e.config.Model != nil {
 		return e.runLegacyModel(ctx, req)
@@ -404,7 +416,8 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 	var skillRouteText string
 	executor := NewToolExecutorWithPermissions(e.config.Tools, e.config.Hooks, e.config.Permissions).
 		WithGuardrail(e.config.Guardrail).
-		WithAllowedTools(cfg.AllowedTools)
+		WithAllowedTools(cfg.AllowedTools).
+		withParentExecutor(e.config.ParentToolExecutor)
 	builder := ContextBuilder{
 		SystemPrompt:         e.config.SystemPrompt,
 		SystemPromptOverride: e.config.SystemPromptOverride,
@@ -456,8 +469,10 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 	isTask := cfg.Role == agent.AgentRoleTask
 	background := newBackgroundTools(isMain && e.config.BackgroundTasksEnabled, e.config.BackgroundYieldAfter)
 	var agentEvents tool.AgentEventSource
-	parentScope := &tool.UseContext{SessionID: nonEmpty(runReq.SessionID, string(cfg.ID)), AgentID: string(cfg.ID), WorkDir: cfg.WorkDir}
-	if isMain && e.config.Tools != nil {
+	parentScope := &tool.UseContext{SessionID: nonEmpty(runReq.SessionID, string(cfg.ID)), AgentID: string(cfg.ID), WorkDir: cfg.ProjectWorkDir(), ProjectDir: cfg.ProjectWorkDir(), SwarmID: cfg.SwarmID, WorkspaceMode: cfg.WorkspaceMode}
+	if e.config.AgentEventSource != nil {
+		agentEvents = e.config.AgentEventSource
+	} else if isMain && e.config.Tools != nil {
 		agentEvents, _ = e.config.Tools.Find(tool.TaskToolName).(tool.AgentEventSource)
 	}
 	if agentEvents != nil {
@@ -485,7 +500,11 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 				e.config.OnToolDone(name, output, isError, toolUseID)
 			}
 		})
-		if isMain && e.config.Tools != nil {
+		if e.config.AgentEventSource != nil {
+			agentNotifications := e.config.AgentEventSource.DrainAgentNotifications(parentScope)
+			completed += len(agentNotifications)
+			notifications = append(notifications, agentNotifications...)
+		} else if isMain && e.config.Tools != nil {
 			if source, ok := e.config.Tools.Find(tool.TaskToolName).(tool.AgentNotificationSource); ok {
 				agentNotifications := source.DrainAgentNotifications(parentScope)
 				completed += len(agentNotifications)
@@ -524,18 +543,33 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 		}
 		return count
 	}
+	messageConfig := cfg
+	if isMain {
+		messageConfig.ParentSessionID = nonEmpty(runReq.SessionID, string(cfg.ID))
+	}
+	drainAgentMessages := func() (int, error) {
+		return e.receiveAgentMessages(ctx, messageConfig, &runReq, &messages, workingSet, runUsage)
+	}
 	// Subscribe before draining: completion/questions cannot be lost between
 	// an empty mailbox check and sleeping. Model calls remain on this loop.
 	waitForAgentEvent := func() (int, error) {
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
+		var queuedPromptTick <-chan time.Time
+		if isMain && e.config.QueuedPrompts != nil {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			queuedPromptTick = ticker.C
+		}
 		for {
 			var wake <-chan struct{}
 			live, questions := false, false
 			if agentEvents != nil {
 				wake, live, questions = agentEvents.ParentEvents(parentScope)
 			}
-			injected := drainBackground(false) + drainQueuedPrompts()
+			messageCount, err := drainAgentMessages()
+			if err != nil {
+				return 0, err
+			}
+			injected := drainBackground(false) + drainQueuedPrompts() + messageCount
 			if injected > 0 || questions || (!live && !background.hasPending()) {
 				return injected, nil
 			}
@@ -543,14 +577,19 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			if background != nil {
 				backgroundWake = background.wake
 			}
-			select {
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			case <-wake:
-			case <-backgroundWake:
-			case <-ticker.C:
-				if injected := drainQueuedPrompts(); injected > 0 {
-					return injected, nil
+		waiting:
+			for {
+				select {
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				case <-wake:
+					break waiting
+				case <-backgroundWake:
+					break waiting
+				case <-queuedPromptTick:
+					if injected := drainQueuedPrompts(); injected > 0 {
+						return injected, nil
+					}
 				}
 			}
 		}
@@ -578,8 +617,12 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 		if err := ctx.Err(); err != nil {
 			return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: err.Error()}, Messages: messages}
 		}
-		injected := drainBackground(false) + drainQueuedPrompts()
-		if isMain && turn > 0 && injected == 0 && agentEvents != nil {
+		messageCount, messageErr := drainAgentMessages()
+		if messageErr != nil {
+			return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: messageErr.Error(), NoRetry: true}, Messages: messages}
+		}
+		injected := drainBackground(false) + drainQueuedPrompts() + messageCount
+		if (isMain || e.config.AgentEventSource != nil) && turn > 0 && injected == 0 && agentEvents != nil {
 			_, live, questions := agentEvents.ParentEvents(parentScope)
 			if live && !questions {
 				if e.config.OnStatus != nil {
@@ -611,7 +654,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			if tool.BatchWrapped(candidate.Name()) {
 				continue
 			}
-			if candidate.Name() == tool.TaskToolName || candidate.Name() == tool.SubagentToolName {
+			if candidate.Name() == tool.SubagentToolName {
 				if !e.config.Permissions.DelegationEnabled() || !isMain {
 					continue
 				}
@@ -946,7 +989,15 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			// Only a completion received while waiting should wake an idle reply.
 			mode := e.config.Permissions.Mode()
 			skipBashWake := mode == permission.ModeBypass || mode == permission.ModeUltra
-			injected := drainBackground(skipBashWake) + drainQueuedPrompts()
+			messageCount := 0
+			if turnLimit <= 0 || turn+1 < turnLimit {
+				var messageErr error
+				messageCount, messageErr = drainAgentMessages()
+				if messageErr != nil {
+					return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: messageErr.Error(), NoRetry: true}, Messages: messages}
+				}
+			}
+			injected := drainBackground(skipBashWake) + drainQueuedPrompts() + messageCount
 			if injected > 0 {
 				if turnLimit > 0 && turn+1 >= turnLimit {
 					return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: fmt.Sprintf("max turns reached: %d; queued/background messages saved but not processed", turnLimit)}, Messages: messages}
@@ -1002,6 +1053,9 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 					MessageID:         use.ID,
 					RunID:             cfg.RunID,
 					WorkDir:           cfg.WorkDir,
+					ProjectDir:        cfg.ProjectWorkDir(),
+					SwarmID:           cfg.SwarmID,
+					WorkspaceMode:     cfg.WorkspaceMode,
 					SkillRoots:        callSkillRoots,
 					AgentID:           string(cfg.ID),
 					AgentRole:         string(cfg.Role),
@@ -1050,11 +1104,6 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			}
 			if e.config.BindCheckpoint != nil {
 				e.config.BindCheckpoint(ctx, toolEnv.UseContext)
-			}
-			if isMain && e.config.SolAPI != nil {
-				toolEnv.UseContext.SolAPI = func(ctx context.Context, req tool.SolAPIRequest) (any, error) {
-					return e.config.SolAPI(ctx, nonEmpty(runReq.SessionID, string(cfg.ID)), cfg.WorkDir, req)
-				}
 			}
 			toolEnv.UseContext.BatchTools = e.config.Tools.All
 			toolEnv.UseContext.ContextControl = func(controlCtx context.Context, name string, req contextcompression.Request) (any, error) {
@@ -1160,12 +1209,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 				*compression = *next
 				return data, nil
 			}
-			toolEnv.UseContext.BatchLookup = func(name string) tool.Tool {
-				if name == tool.SolAPIToolName && !isMain {
-					return nil
-				}
-				return e.config.Tools.Find(name)
-			}
+			toolEnv.UseContext.BatchLookup = e.config.Tools.Find
 			toolEnv.UseContext.BatchDispatch = func(batchCtx context.Context, name string, childInput json.RawMessage) (*tool.ContentBlock, error) {
 				if name == tool.BatchToolName {
 					return nil, fmt.Errorf("nested batches are not supported")

@@ -113,21 +113,23 @@ type Record struct {
 	Compression *contextcompression.State `json:"compression,omitempty"`
 	// ForkParentSessionID stays fixed when another project session resumes us.
 	// Empty legacy records fall back to Config.ParentSessionID until resumed.
-	ForkParentSessionID string      `json:"fork_parent_session_id,omitempty"`
-	MessageTimestamps   []time.Time `json:"message_timestamps,omitempty"`
-	Config              AgentConfig
-	Status              AgentStatus
-	Result              AgentResult
-	Runs                []RunRecord
-	Events              []SessionEvent
-	Messages            []sdk.MessageParam
-	ParentRequests      []ParentRequest `json:"parent_requests,omitempty"`
-	Context             []int
-	ForkID              string
-	WorkingSet          json.RawMessage
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
-	Archived            bool
+	MessageRootID        AgentID     `json:"message_root_id,omitempty"`
+	MessageRootSessionID string      `json:"message_root_session_id,omitempty"`
+	ForkParentSessionID  string      `json:"fork_parent_session_id,omitempty"`
+	MessageTimestamps    []time.Time `json:"message_timestamps,omitempty"`
+	Config               AgentConfig
+	Status               AgentStatus
+	Result               AgentResult
+	Runs                 []RunRecord
+	Events               []SessionEvent
+	Messages             []sdk.MessageParam
+	ParentRequests       []ParentRequest `json:"parent_requests,omitempty"`
+	Context              []int
+	ForkID               string
+	WorkingSet           json.RawMessage
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+	Archived             bool
 }
 
 func NewID(prefix string) string { return prefix + "-" + strings.ToLower(rand.Text()) }

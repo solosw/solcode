@@ -139,7 +139,7 @@ func (s *Service) Check(t tool.Tool, input json.RawMessage) Decision {
 	s.mu.RUnlock()
 
 	// A tool allowlist cannot override the delegation mode/setting gate.
-	if t.Name() == tool.TaskToolName || t.Name() == tool.SubagentToolName {
+	if (t.Name() == tool.TaskToolName && !tool.TaskMessageCall(input)) || t.Name() == tool.SubagentToolName {
 		if mode != ModeUltra && mode != ModeBypass {
 			return Decision{Allowed: false, Reason: "Task and sub-agents require bypass (built-in roles) or ultra mode"}
 		}

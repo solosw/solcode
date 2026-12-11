@@ -28,7 +28,6 @@ var coreToolNames = map[string]bool{
 	tool.GrepToolName:        true,
 	tool.LSToolName:          true,
 	tool.ModeSwitchToolName:  true,
-	tool.SolAPIToolName:      true,
 	"LSP":                    true,
 	tool.TaskToolName:        true,
 	tool.TodoWriteToolName:   true,

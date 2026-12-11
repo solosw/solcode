@@ -173,7 +173,15 @@ func TestListParentMailboxesMatchesNarrowUnmarshal(t *testing.T) {
 		data := []byte("{\"messages\":[\"" + strings.Repeat("transcript", 65536) + "\"],\"subagent\":" + string(meta) + tail + "}")
 		var want struct {
 			Subagent struct {
-				Config         struct{ ID agent.AgentID }
+				Config struct {
+					ID              agent.AgentID
+					ParentID        agent.AgentID
+					ParentSessionID string
+					WorkDir         string
+					ProjectDir      string              `json:"project_dir"`
+					SwarmID         string              `json:"swarm_id"`
+					WorkspaceMode   agent.WorkspaceMode `json:"workspace_mode"`
+				}
 				Status         agent.AgentStatus
 				ParentRequests []agent.ParentRequest `json:"parent_requests"`
 				Archived       bool
@@ -186,7 +194,7 @@ func TestListParentMailboxesMatchesNarrowUnmarshal(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := store.ListParentMailboxes(t.Context())
-		expected := &agent.Record{Status: want.Subagent.Status, ParentRequests: want.Subagent.ParentRequests, Archived: want.Subagent.Archived}
+		expected := &agent.Record{Config: agent.AgentConfig{ID: want.Subagent.Config.ID, ParentID: want.Subagent.Config.ParentID, ParentSessionID: want.Subagent.Config.ParentSessionID, WorkDir: want.Subagent.Config.WorkDir, ProjectDir: want.Subagent.Config.ProjectDir, SwarmID: want.Subagent.Config.SwarmID, WorkspaceMode: want.Subagent.Config.WorkspaceMode}, Status: want.Subagent.Status, ParentRequests: want.Subagent.ParentRequests, Archived: want.Subagent.Archived}
 		if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], expected) {
 			t.Fatalf("tail %q: got %+v, %v; want %+v", tail, got, err, expected)
 		}

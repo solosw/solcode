@@ -47,11 +47,17 @@ type AgentConfig struct {
 	ParentContext           Snapshot `json:"-"`
 	AcknowledgeInterruption bool
 	RecoveryNote            string `json:"-"`
+	messageWakeIDs          []string
 	ID                      AgentID
 	ParentID                AgentID
 	Role                    AgentRole
 	Description             string
 	WorkDir                 string
+	ProjectDir              string        `json:"project_dir,omitempty"`
+	SwarmID                 string        `json:"swarm_id,omitempty"`
+	WorkspaceMode           WorkspaceMode `json:"workspace_mode,omitempty"`
+	WorkspaceBranch         string        `json:"workspace_branch,omitempty"`
+	WorkspaceBaseCommit     string        `json:"workspace_base_commit,omitempty"`
 	Prompt                  string
 	AllowedTools            []string
 	MaxTurns                int
@@ -93,17 +99,21 @@ type AgentResult struct {
 }
 
 type AgentStatus struct {
-	AgentType       string     `json:"agent_type,omitempty"`
-	RunID           string     `json:"run_id"`
-	ParentSessionID string     `json:"parent_session_id,omitempty"`
-	WorkDir         string     `json:"work_dir,omitempty"`
-	Description     string     `json:"description,omitempty"`
-	ID              AgentID    `json:"agent_id"`
-	ParentID        AgentID    `json:"parent_id,omitempty"`
-	Role            AgentRole  `json:"role"`
-	State           AgentState `json:"state"`
-	StartedAt       time.Time  `json:"started_at"`
-	EndedAt         *time.Time `json:"ended_at,omitempty"`
+	AgentType           string        `json:"agent_type,omitempty"`
+	RunID               string        `json:"run_id"`
+	ParentSessionID     string        `json:"parent_session_id,omitempty"`
+	WorkDir             string        `json:"work_dir,omitempty"`
+	ProjectDir          string        `json:"project_dir,omitempty"`
+	SwarmID             string        `json:"swarm_id,omitempty"`
+	WorkspaceMode       WorkspaceMode `json:"workspace_mode,omitempty"`
+	WorkspaceBaseCommit string        `json:"workspace_base_commit,omitempty"`
+	Description         string        `json:"description,omitempty"`
+	ID                  AgentID       `json:"agent_id"`
+	ParentID            AgentID       `json:"parent_id,omitempty"`
+	Role                AgentRole     `json:"role"`
+	State               AgentState    `json:"state"`
+	StartedAt           time.Time     `json:"started_at"`
+	EndedAt             *time.Time    `json:"ended_at,omitempty"`
 }
 
 type Runner interface {
@@ -113,6 +123,7 @@ type Runner interface {
 type Coordinator struct {
 	mu                 sync.RWMutex
 	runner             Runner
+	workspacePreparer  WorkspacePreparer
 	agents             map[AgentID]*runningAgent
 	eventHandler       func(Event)
 	store              Store
@@ -120,6 +131,14 @@ type Coordinator struct {
 	notifications      []Event
 	changed            chan struct{}
 	deliveredQuestions map[string]bool
+	messages           map[string]Message
+	messageHandler     func(Message)
+	messageResumer     func(context.Context, AgentConfig) (AgentConfig, error)
+	messageWaking      map[AgentID]bool
+	messageWakeAgain   map[AgentID]bool
+	messageWG          sync.WaitGroup
+	messageContext     context.Context
+	messageCancel      context.CancelFunc
 }
 
 type runningAgent struct {
@@ -133,7 +152,8 @@ type runningAgent struct {
 }
 
 func NewCoordinator(runner Runner, stores ...Store) *Coordinator {
-	c := &Coordinator{runner: runner, agents: make(map[AgentID]*runningAgent), changed: make(chan struct{}), deliveredQuestions: make(map[string]bool)}
+	messageCtx, messageCancel := context.WithCancel(context.Background())
+	c := &Coordinator{messageContext: messageCtx, messageCancel: messageCancel, runner: runner, agents: make(map[AgentID]*runningAgent), changed: make(chan struct{}), deliveredQuestions: make(map[string]bool)}
 	if len(stores) > 0 {
 		c.store = stores[0]
 	}

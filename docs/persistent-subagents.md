@@ -3,10 +3,52 @@
 Task is disabled in Bypass by default. Enable **Settings → Features → Bypass
 sub-agents** or set `"permissions": {"bypass_subagents": true}` to allow the three
 built-in roles: explorer, worker and reviewer. Ultra is unaffected by this toggle
-and additionally permits configured custom roles. Other modes do not
-grant Task access, even through tool allowlists. Task graphs, dependencies,
+and additionally permits configured custom roles. Delegation requires one of
+these modes even with a tool allowlist. Task graphs, dependencies,
 user-configured model selection, retries and automatic background completion remain
 supported. `AskParent` and `ReplyChild` provide run-specific parent/child questions.
+
+## Runtime and workspaces
+
+Children run as host processes through SolCode's native implementation of Scion's
+Go runtime interface. Docker, Podman and a VM are not required. Each worker owns
+its model conversation; tool execution, permissions and durable checkpoints are
+coordinated by the parent host. Loading a saved conversation does not start a
+process or replay its historical tools.
+
+Ordinary Task calls share the main project directory, including Git projects.
+Use `/swarm <task>` to ask the main agent to divide work among children in separate
+workspaces. ACP v1, ACP v2 and the TUI expose this command. It applies to that
+prompt run; a later ordinary prompt does not silently create another swarm.
+
+| Request | New child workspace |
+| --- | --- |
+| Ordinary Task | Shared project directory |
+| `/swarm` in a Git working tree | Separate Git worktree for each child |
+| `/swarm` in a directory without Git | Separate initially empty directory for each child |
+
+The main agent stays in the project directory. Nested tasks inherit their
+creating agent's group and workspace policy. Resume reuses the saved child
+workspace and policy, even when requested from a later ordinary prompt.
+Child status retains both the project scope and the actual execution directory;
+ACP child tool paths use the execution directory.
+
+Git swarms use HEAD directly when clean; otherwise a private temporary index
+builds an internal snapshot of final working-tree content, including non-ignored
+untracked files, without changing the source index, HEAD or user branches. This
+snapshot object is the input baseline and leaves the user branch at its original
+commit. Repositories using submodules or unsupported filter attributes report
+an error. For empty workspaces, give the child the original project path as a
+reference. The native runtime uses the host's filesystem permissions.
+Workspaces persist for resume; a missing saved workspace is an error. The main
+agent reviews results and applies selected changes through the usual project
+tools. `Task status` reports the Git `workspace_base_commit` for reviewing each
+worktree against its input and checking for overlap with current project edits.
+With checkpoints enabled, edits through the project tools can be rewound.
+
+`/swarm` preserves the current permission mode, role and allowed-tool ceilings.
+It does not enable Task in a mode where Task is unavailable. A skill named
+`swarm` remains available as `/skill.swarm` in ACP.
 
 ## Create and continue
 
@@ -96,6 +138,41 @@ Within a graph, set agent_id separately on each item. Two tasks sharing an agent
 must have a dependency edge, or use serial execution. Results from a predecessor
 using the same agent are not injected again as prompt text.
 
+## Direct messages
+
+Use Task to send a message to a child or an eligible sibling. A child can address
+its parent with `agent_id=parent`:
+
+~~~json
+{"action":"send","agent_id":"parent","message_id":"review-ready-1","message":"The implementation is ready for review."}
+~~~
+
+The host supplies sender identity and validates the recipient against the
+project, parent/session ownership and swarm group. Reusing a message_id with the
+same recipient and text is idempotent. A send receipt means the envelope was
+accepted into the mailbox; it does not mean the recipient completed the work.
+Use `action=history` with `history_kind=mailbox` to inspect envelopes, delivery
+receipts and wake failures.
+
+A running agent reads mail at a normal model boundary. An idle child resumes its
+saved conversation under current permissions, current role instructions and model
+settings, intersected with its original allowed-tool ceiling. An attached idle
+main session receives mail through the existing serialized TUI/ACP prompt loop.
+New and restored ACP sessions attach before their first user prompt. Busy main
+sessions consume mail in their current run instead of starting a second loop.
+
+Mailbox delivery is acknowledged only after its model context is checkpointed.
+The same stable envelope is recognized after a crash between the checkpoint and
+receipt, so it is not inserted twice. ACP v2 saves an accepted wake prompt before
+starting the model and reuses its message ID on recovery. Cancelling the main
+run leaves unconsumed mail pending and pauses automatic wake attempts until a
+new user run, attachment or incoming message. A failed idle wake is also paused;
+it does not repeatedly launch new runs.
+
+The JavaScript `solapi` listener tool has been removed. No listener registration
+is needed to exchange agent messages, and the durable mailbox is the single
+source for pending delivery. Wake hints do not hold a second copy of the queue.
+
 ## Roles and configuration
 
 agent_type selects a role; agent_id identifies a specific independent instance.
@@ -152,7 +229,7 @@ persisted instance ceiling. Global permission checks and revocations still apply
 on every tool call, including BatchTool children. AskParent is a coordination
 exception to child allowed_tools ceilings (including read-only roles), not to
 global permissions, hooks or guardrails. A parent answer never grants new tool
-permissions. Nested agents remain forbidden.
+permissions. Nested tasks remain subject to the same inherited tool ceilings.
 
 ## Context inheritance
 
@@ -297,6 +374,7 @@ from other sessions of the same project without moving files:
 ~~~text
 subagents/<agent_id>.json       metadata, run/event audit, local messages, context indexes
 subagents/<agent_id>.run.lock   OS-owned exclusive run lock (never manually remove it)
+subagents/mailbox/             direct-message envelopes and delivery receipts
 subagents/forks/<hash>.json     immutable inherited-context manifest
 subagents/forks/messages/      shared content-addressed message objects
 observations/<agent_id>/       offloaded tool payloads

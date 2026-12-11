@@ -28,8 +28,6 @@ type TerminalRunner interface {
 }
 
 type UseContext struct {
-	// SolAPI is bound by the main runner to its current session.
-	SolAPI         func(ctx context.Context, request SolAPIRequest) (any, error)
 	ContextControl func(context.Context, string, contextcompression.Request) (any, error)
 	// Delegation inherits this runtime ceiling, never the parent snapshot.
 	AllowedTools   []string
@@ -44,6 +42,10 @@ type UseContext struct {
 	RunID     string
 	MessageID string
 	WorkDir   string
+	// Host-owned project/group identity, separate from the execution directory.
+	ProjectDir    string
+	SwarmID       string
+	WorkspaceMode agent.WorkspaceMode
 	// SkillRoots are absolute skill package directories (Agent Skills roots).
 	// Relative paths like scripts/… or references/… resolve against these
 	// when they are not found under WorkDir (or prefer them when skill-shaped).

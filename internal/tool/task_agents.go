@@ -55,7 +55,7 @@ func taskScope(uctx *UseContext) agent.Scope {
 	if uctx == nil {
 		return agent.Scope{}
 	}
-	return agent.Scope{ParentID: agent.AgentID(uctx.AgentID), ParentSessionID: uctx.SessionID, WorkDir: uctx.WorkDir}
+	return agent.Scope{ParentID: agent.AgentID(uctx.AgentID), ParentSessionID: uctx.SessionID, WorkDir: firstNonEmpty(uctx.ProjectDir, uctx.WorkDir)}
 }
 
 func (t *taskTool) manage(ctx context.Context, uctx *UseContext, params TaskParams) (*ContentBlock, error) {
@@ -69,6 +69,27 @@ func (t *taskTool) manage(ctx context.Context, uctx *UseContext, params TaskPara
 			return nil, err
 		}
 		return Result(string(data)), nil
+	}
+	if params.Action == "send" {
+		message, err := t.coordinator.SendMessage(ctx, taskMessageScope(uctx), agent.SendMessageRequest{AgentID: agent.AgentID(params.AgentID), RunID: params.RunID, MessageID: params.MessageID, Message: params.Message})
+		if err != nil {
+			return ErrorResult(err.Error()), nil
+		}
+		return encode(map[string]any{"accepted": true, "task_complete": false, "message": message})
+	}
+	if params.Action == "history" && params.HistoryKind == "mailbox" {
+		if params.Offset < 0 || params.Limit < 0 || params.Limit > 100 {
+			return ErrorResult("history offset must be >=0 and limit must be <=100"), nil
+		}
+		id := agent.AgentID(params.AgentID)
+		if id == "" && uctx != nil {
+			id = agent.AgentID(uctx.AgentID)
+		}
+		messages, err := t.coordinator.MessageHistory(ctx, taskMessageScope(uctx), id)
+		if err != nil {
+			return ErrorResult(err.Error()), nil
+		}
+		return historyPage(params, id, "mailbox", messages)
 	}
 	if params.Action == "questions" {
 		questions, err := t.coordinator.ParentQuestions(ctx, scope)

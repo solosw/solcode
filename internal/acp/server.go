@@ -323,7 +323,10 @@ func (s *Server) handleSessionNew(ctx context.Context, msg jsonrpcMessage) error
 		return s.conn.ReplyError(msg.ID, JSONRPCInternalError, "could not save initial session configuration: "+err.Error())
 	}
 	if s.isV2() {
-		return s.conn.Reply(msg.ID, v2SessionResult{SessionID: sess.id, ConfigOptions: v2ConfigOptions(sess.configOptions()), AvailableCommands: s.v2Commands(sess)})
+		if err := s.conn.Reply(msg.ID, v2SessionResult{SessionID: sess.id, ConfigOptions: v2ConfigOptions(sess.configOptions()), AvailableCommands: s.v2Commands(sess)}); err != nil {
+			return err
+		}
+		return s.ensureSessionTriggers(sess)
 	}
 	if err := s.conn.Reply(msg.ID, SessionNewResult{
 		ConfigOptions: sess.configOptions(),
@@ -335,7 +338,7 @@ func (s *Server) handleSessionNew(ctx context.Context, msg jsonrpcMessage) error
 	// A client generally does not register the session until it receives this
 	// response. Publish command completion metadata only afterwards.
 	s.emitSessionBootstrap(sess)
-	return nil
+	return s.ensureSessionTriggers(sess)
 }
 
 // initializeNewSessionMemory applies the ACP new-session default, including
@@ -486,7 +489,7 @@ func (s *Server) handleSessionLoad(ctx context.Context, msg jsonrpcMessage) erro
 		return err
 	}
 	s.emitSessionBootstrap(sess)
-	return nil
+	return s.ensureSessionTriggers(sess)
 }
 
 func (s *Server) handleSessionPrompt(ctx context.Context, msg jsonrpcMessage) error {
@@ -573,6 +576,10 @@ func (s *Server) runSessionPrompt(runCtx context.Context, msg jsonrpcMessage, se
 		}
 		var err error
 		prompt, err = sess.expandSkillCommand(prompt)
+		if err != nil {
+			return finish(StopReasonRefusal, err)
+		}
+		runCtx, prompt, err = app.PrepareSwarmPrompt(runCtx, prompt, sess.workDir)
 		if err != nil {
 			return finish(StopReasonRefusal, err)
 		}

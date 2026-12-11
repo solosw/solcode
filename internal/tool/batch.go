@@ -696,7 +696,7 @@ func isTransientError(text string) bool {
 // individually in the model tool schema.
 func BatchWrapped(name string) bool {
 	switch name {
-	case ViewToolName, GrepToolName, GlobToolName, LSToolName, EditToolName, MultiEditToolName, WriteToolName, MultiWriteToolName, BashToolName, "LSP", SolAPIToolName:
+	case ViewToolName, GrepToolName, GlobToolName, LSToolName, EditToolName, MultiEditToolName, WriteToolName, MultiWriteToolName, BashToolName, "LSP":
 		return true
 	default:
 		return false

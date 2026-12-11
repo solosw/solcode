@@ -402,7 +402,7 @@ func TestHTTPRealToolsWithoutApproval(t *testing.T) {
 					t.Errorf("tool %s not exported", name)
 				}
 			}
-			for _, name := range []string{"Task", "Subagent", "AskParent", "ReplyChild", "AskUser", "AskUserQuestion", "ModeSwitch", "solapi", "ImageGenerate", "ImageEdit", "ReadObservation"} {
+			for _, name := range []string{"Task", "Subagent", "AskParent", "ReplyChild", "AskUser", "AskUserQuestion", "ModeSwitch", "ImageGenerate", "ImageEdit", "ReadObservation"} {
 				if names[name] {
 					t.Errorf("internal tool %s was exported", name)
 				}

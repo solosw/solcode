@@ -1,9 +1,11 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 
+	"github.com/solosw/solcode/internal/agent"
 	"github.com/solosw/solcode/internal/tool"
 )
 
@@ -125,8 +127,14 @@ func (s *Server) emitSubagentProgress(root *acpSession, event tool.AgentProgress
 // announceSubagent is called with root.subagentMu held. Identity is stable across
 // session/load and process restarts, and is scoped to the ACP root conversation.
 func (s *Server) announceSubagent(root *acpSession, key, parentID, runID, title, description string) *acpSubagent {
+	workDir := root.workDir
+	if root.application != nil && root.application.Coordinator != nil {
+		if record, err := root.application.Coordinator.Get(context.Background(), agent.AgentID(key), agent.Scope{WorkDir: root.workDir}); err == nil && record.Status.WorkDir != "" {
+			workDir = record.Status.WorkDir
+		}
+	}
 	child := &acpSubagent{parentID: parentID, runID: runID, runs: map[string]bool{runID: true}, session: &acpSession{
-		id: root.id + "/agent/" + key, workDir: root.workDir,
+		id: root.id + "/agent/" + key, workDir: workDir,
 		toolCalls: make(map[string]string), toolCallsByID: make(map[string]string),
 		lastToolInput: make(map[string]json.RawMessage),
 	}}

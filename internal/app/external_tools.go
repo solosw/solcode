@@ -72,7 +72,7 @@ func filterExternalTools(registry *tool.Registry) {
 	var exposed []tool.Tool
 	for _, selected := range registry.All() {
 		switch selected.Name() {
-		case "Task", "Subagent", "AskParent", "ReplyChild", "AskUser", "ModeSwitch", "solapi",
+		case "Task", "Subagent", "AskParent", "ReplyChild", "AskUser", "ModeSwitch",
 			"ImageGenerate", "ImageEdit", "ReadObservation":
 			continue
 		}

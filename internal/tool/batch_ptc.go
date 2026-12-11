@@ -94,7 +94,7 @@ func (bt *batchTool) invokePTC(ctx context.Context, uctx *UseContext, input json
 	var pending []ptcCall
 	calls := 0
 	tools := vm.NewObject()
-	names := []string{ViewToolName, GrepToolName, GlobToolName, LSToolName, EditToolName, MultiEditToolName, WriteToolName, MultiWriteToolName, BashToolName, "LSP", SolAPIToolName}
+	names := []string{ViewToolName, GrepToolName, GlobToolName, LSToolName, EditToolName, MultiEditToolName, WriteToolName, MultiWriteToolName, BashToolName, "LSP"}
 	if uctx.BatchTools != nil {
 		names = nil
 		for _, child := range uctx.BatchTools() {

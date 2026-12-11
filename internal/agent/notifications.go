@@ -15,7 +15,7 @@ func (c *Coordinator) DrainNotifications(scope Scope) []Event {
 	remaining := c.notifications[:0]
 	for _, event := range c.notifications {
 		status := event.Status
-		if status.ParentSessionID == scope.ParentSessionID && filepath.Clean(status.WorkDir) == filepath.Clean(scope.WorkDir) && (scope.ParentSessionID != "" || status.ParentID == scope.ParentID) {
+		if status.ParentSessionID == scope.ParentSessionID && filepath.Clean(status.ProjectWorkDir()) == filepath.Clean(scope.WorkDir) && (scope.ParentSessionID != "" || status.ParentID == scope.ParentID) {
 			events = append(events, event)
 		} else {
 			remaining = append(remaining, event)
@@ -40,10 +40,14 @@ func (c *Coordinator) Close() {
 		}
 	}
 	c.mu.Unlock()
+	if c.messageCancel != nil {
+		c.messageCancel()
+	}
 	for _, a := range running {
 		a.cancel()
 	}
 	for _, a := range running {
 		<-a.done
 	}
+	c.messageWG.Wait()
 }

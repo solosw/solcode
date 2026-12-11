@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/solosw/solcode/internal/httpproxy"
@@ -30,7 +31,10 @@ func parseSlashCommand(input string) (slashCommand, bool) {
 	if body == "" {
 		return slashCommand{}, false
 	}
-	name, args, _ := strings.Cut(body, " ")
+	name, args := body, ""
+	if i := strings.IndexFunc(body, unicode.IsSpace); i >= 0 {
+		name, args = body[:i], body[i:]
+	}
 	name = strings.ToLower(strings.TrimSpace(name))
 	args = strings.TrimSpace(args)
 	if !isSlashCommandName(name) {
@@ -81,6 +85,7 @@ func slashHelpText() string {
 		"/mcp — browse MCP servers and toggle enabled/disabled",
 		"/proxy [url|on|off|clear] — show or set HTTP(S) proxy",
 		"/goal [description] — work from goal.md until complete",
+		"/swarm <task> — coordinate agents in separate workspaces",
 		"/workflows — list loaded workflows (explicit Task graphs)",
 		"/workflow <name> [args] — run workflow; /[name]-workflow is its shortcut",
 		"/workflow-edit — terminal workflow orchestrator (list/edit tasks)",
@@ -92,6 +97,10 @@ func slashHelpText() string {
 func (m *Model) handleSlashCommand(input string) (bool, tea.Cmd) {
 	cmd, ok := parseSlashCommand(input)
 	if !ok {
+		return false, nil
+	}
+	if cmd.Name == "swarm" {
+		// Submit through App so the group is scoped to the normal prompt run.
 		return false, nil
 	}
 	// Direct workflow shortcut: /ppt-workflow args → same as /workflow ppt args
@@ -434,6 +443,7 @@ var builtinCommands = map[string]bool{
 	"mcp":             true,
 	"proxy":           true,
 	"goal":            true,
+	"swarm":           true,
 	"workflows":       true,
 	"workflow":        true,
 	"workflow-edit":   true,

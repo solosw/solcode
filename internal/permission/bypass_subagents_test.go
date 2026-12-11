@@ -50,6 +50,25 @@ func TestBypassSubagentsDefaultAndRuntimeToggle(t *testing.T) {
 	}
 }
 
+func TestTaskMessagesRespectPermissionsWithoutDelegation(t *testing.T) {
+	svc := NewService(ModeBypass)
+	task := tool.NewTaskTool(nil)
+	send := []byte(`{"action":"send","agent_id":"parent","message":"ready"}`)
+	history := []byte(`{"action":"history","history_kind":"mailbox"}`)
+	if !svc.Check(task, send).Allowed || !svc.Check(task, history).Allowed {
+		t.Fatal("messaging requires delegation opt-in")
+	}
+	svc.SetMode(ModePlan)
+	if svc.Check(task, send).Allowed || !svc.Check(task, history).Allowed {
+		t.Fatal("plan mode must allow mailbox reads only")
+	}
+	svc.SetMode(ModeBypass)
+	svc.DenyTool(task.Name())
+	if svc.Check(task, send).Allowed || svc.Check(task, history).Allowed {
+		t.Fatal("messaging bypassed a session tool denial")
+	}
+}
+
 func TestNilServiceDoesNotExposeDelegation(t *testing.T) {
 	var svc *Service
 	svc.SetBypassSubagents(true)

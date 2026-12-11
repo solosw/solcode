@@ -321,7 +321,7 @@ func TestExternalToolsDoNotUseInternalModels(t *testing.T) {
 			if s.app.jev != nil || s.app.memory != nil || s.app.organizer != nil {
 				t.Fatal("external session initialized internal model runtimes")
 			}
-			blocked := []string{"Task", "Subagent", "AskParent", "ReplyChild", "ModeSwitch", "solapi", "ImageGenerate", "ImageEdit", "ReadObservation", "AskUser", "AskUserQuestion"}
+			blocked := []string{"Task", "Subagent", "AskParent", "ReplyChild", "ModeSwitch", "ImageGenerate", "ImageEdit", "ReadObservation", "AskUser", "AskUserQuestion"}
 			tools, err := s.Tools(t.Context())
 			if err != nil {
 				t.Fatal(err)

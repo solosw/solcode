@@ -28,7 +28,7 @@ func (t *subagentTool) applyRole(ctx context.Context, uctx *UseContext, params *
 	}
 	workDir := ""
 	if uctx != nil {
-		workDir = uctx.WorkDir
+		workDir = firstNonEmpty(uctx.ProjectDir, uctx.WorkDir)
 		if uctx.PermissionMode == "bypass" && !agent.IsBuiltinType(params.AgentType) {
 			return fmt.Errorf("bypass only allows explorer, worker, reviewer; agent_type=%q", params.AgentType)
 		}

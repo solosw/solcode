@@ -468,6 +468,7 @@ func availableCommands() []AvailableCommand {
 		{Name: "mcp", Description: "Browse MCP servers and toggle enabled/disabled"},
 		{Name: "proxy", Description: "Show or set HTTP(S) proxy", Input: &AvailableCommandInput{Hint: "url | on | off | clear"}},
 		{Name: "goal", Description: "Work from goal.md until complete", Input: &AvailableCommandInput{Hint: "optional description"}},
+		{Name: "swarm", Description: "Coordinate agents in separate workspaces", Input: &AvailableCommandInput{Hint: "task"}},
 		{Name: "workflows", Description: "List loaded workflows"},
 	}
 }

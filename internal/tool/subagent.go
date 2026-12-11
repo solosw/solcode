@@ -90,9 +90,6 @@ func (t *subagentTool) Invoke(ctx context.Context, uctx *UseContext, input json.
 	if err := json.Unmarshal(input, &params); err != nil {
 		return ErrorResult("invalid parameters: " + err.Error()), nil
 	}
-	if uctx != nil && uctx.AgentRole != "" && uctx.AgentRole != "main" {
-		return ErrorResult("nested subagents are not allowed"), nil
-	}
 	if err := t.prepare(ctx, uctx, &params); err != nil {
 		return ErrorResult(err.Error()), nil
 	}
@@ -187,10 +184,12 @@ func (t *subagentTool) startAttempt(ctx context.Context, uctx *UseContext, param
 		label = params.Description
 	}
 	parentID := parentAgentID(uctx)
-	workDir := ""
+	workDir, projectDir, swarmID := "", "", ""
+	var workspaceMode agent.WorkspaceMode
 	parentTool := parentToolUseID(uctx)
 	if uctx != nil {
 		workDir = uctx.WorkDir
+		projectDir, swarmID, workspaceMode = uctx.ProjectDir, uctx.SwarmID, uctx.WorkspaceMode
 	}
 	id := agent.AgentID(params.AgentID)
 	emitAgentProgress(uctx, AgentProgressEvent{
@@ -228,6 +227,9 @@ func (t *subagentTool) startAttempt(ctx context.Context, uctx *UseContext, param
 		RoleInstructions: params.roleInstructions,
 		Description:      params.Description,
 		WorkDir:          workDir,
+		ProjectDir:       projectDir,
+		SwarmID:          swarmID,
+		WorkspaceMode:    workspaceMode,
 		Prompt:           params.Prompt,
 		AllowedTools:     params.AllowedTools,
 		UnlimitedTurns:   true,

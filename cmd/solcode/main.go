@@ -50,6 +50,9 @@ import (
 var version = "dev"
 
 func main() {
+	if isSubagentWorkerCommand(os.Args[1:]) {
+		os.Exit(runSubagentWorkerCommand(os.Stdin, os.Stdout, os.Stderr))
+	}
 	var configPath string
 	var prompt string
 	var workDir string
