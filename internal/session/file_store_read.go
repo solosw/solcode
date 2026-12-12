@@ -466,6 +466,23 @@ func readSession(ctx context.Context, file *os.File, summary bool) (*Session, er
 	return p.decode(file)
 }
 
+// Summary checks a single destination without materializing its transcript.
+func (s *FileStore) Summary(ctx context.Context, id SessionID) (Summary, error) {
+	file, err := os.Open(s.pathFor(id))
+	if err != nil {
+		return Summary{}, err
+	}
+	defer file.Close()
+	saved, err := readSession(ctx, file, true)
+	if err != nil {
+		return Summary{}, err
+	}
+	if saved.Metadata.ID != id {
+		return Summary{}, NotFoundError{ID: id}
+	}
+	return Summary{saved.Metadata, len(saved.Messages) > 0, len(saved.Subagent) > 0}, nil
+}
+
 func (s *FileStore) ListSummaries(ctx context.Context) ([]Summary, error) {
 	if e := ctx.Err(); e != nil {
 		return nil, e

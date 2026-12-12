@@ -147,6 +147,9 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 	if err := ctx.Err(); err != nil {
 		return ToolResult{Content: tool.ErrorResult(err.Error()), IsError: true}
 	}
+	if call.Name == tool.EventToolName && (x.parentExecutor != nil || env.UseContext == nil || (env.UseContext.AgentRole != "" && env.UseContext.AgentRole != "main")) {
+		return ToolResult{Content: tool.ErrorResult("Event requires a main session"), IsError: true}
+	}
 	if x.parentExecutor != nil && !localWorkerContextTool(call.Name) {
 		return x.parentExecutor(ctx, call, env.UseContext)
 	}

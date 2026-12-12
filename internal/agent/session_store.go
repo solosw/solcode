@@ -7,11 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/solosw/solcode/internal/contextcompression"
+	"reflect"
 	"strings"
 	"time"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/solosw/solcode/internal/contextcompression"
 )
 
 var (
@@ -146,18 +147,30 @@ func ValidID(id string) bool {
 	return true
 }
 
-func (r *Record) Active(fork Snapshot) (Snapshot, error) {
-	out := Snapshot{WorkingSet: append(json.RawMessage(nil), r.WorkingSet...)}
+func (r *Record) activeMessages(fork Snapshot) ([]sdk.MessageParam, error) {
+	var messages []sdk.MessageParam
+	if len(r.Context) > 0 {
+		messages = make([]sdk.MessageParam, 0, len(r.Context))
+	}
 	for _, ref := range r.Context {
 		source, index := r.Messages, ref
 		if ref < 0 {
 			source, index = fork.Messages, -1-ref
 		}
 		if index < 0 || index >= len(source) {
-			return Snapshot{}, fmt.Errorf("invalid context reference %d", ref)
+			return nil, fmt.Errorf("invalid context reference %d", ref)
 		}
-		out.Messages = append(out.Messages, source[index])
+		messages = append(messages, source[index])
 	}
+	return messages, nil
+}
+
+func (r *Record) Active(fork Snapshot) (Snapshot, error) {
+	messages, err := r.activeMessages(fork)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	out := Snapshot{Messages: messages, WorkingSet: append(json.RawMessage(nil), r.WorkingSet...)}
 	if r.Compression != nil {
 		out.Compression = r.Compression.Clone()
 	} else {
@@ -191,7 +204,7 @@ func extendsToolResults(before, after sdk.MessageParam) bool {
 }
 
 func (r *Record) apply(cp Checkpoint, fork Snapshot) error {
-	previous, err := r.Active(fork)
+	previous, err := r.activeMessages(fork)
 	if err != nil {
 		return err
 	}
@@ -199,11 +212,17 @@ func (r *Record) apply(cp Checkpoint, fork Snapshot) error {
 	// Prefix comparison also handles an amended partial tool-result message.
 	prefix := 0
 	if !cp.Compacted {
-		for prefix < len(previous.Messages) && prefix < len(cp.Messages) && messageKey(previous.Messages[prefix]) == messageKey(cp.Messages[prefix]) {
+		for prefix < len(previous) && prefix < len(cp.Messages) {
+			// Avoid re-encoding an unchanged transcript on each worker checkpoint.
+			// SDK values with different in-memory defaults may still serialize identically.
+			old, next := previous[prefix], cp.Messages[prefix]
+			if !reflect.DeepEqual(old, next) && messageKey(old) != messageKey(next) {
+				break
+			}
 			prefix++
 		}
 		refs = append(refs, r.Context[:prefix]...)
-		if prefix == len(previous.Messages)-1 && prefix < len(cp.Messages) && r.Context[prefix] >= 0 && extendsToolResults(previous.Messages[prefix], cp.Messages[prefix]) {
+		if prefix == len(previous)-1 && prefix < len(cp.Messages) && r.Context[prefix] >= 0 && extendsToolResults(previous[prefix], cp.Messages[prefix]) {
 			ref := r.Context[prefix]
 			r.Messages[ref] = cp.Messages[prefix]
 			refs = append(refs, ref)
@@ -220,9 +239,11 @@ func (r *Record) apply(cp Checkpoint, fork Snapshot) error {
 		}
 	}
 	for _, m := range cp.Messages[prefix:] {
-		if ref, ok := known[messageKey(m)]; cp.Compacted && ok {
-			refs = append(refs, ref)
-			continue
+		if cp.Compacted {
+			if ref, ok := known[messageKey(m)]; ok {
+				refs = append(refs, ref)
+				continue
+			}
 		}
 		refs = append(refs, len(r.Messages))
 		r.Messages = append(r.Messages, m)

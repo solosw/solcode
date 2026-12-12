@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,9 +20,11 @@ import (
 	cpanthropic "github.com/solosw/solcode/internal/anthropic"
 	"github.com/solosw/solcode/internal/config"
 	"github.com/solosw/solcode/internal/engine"
+	"github.com/solosw/solcode/internal/hook"
 	"github.com/solosw/solcode/internal/permission"
 	"github.com/solosw/solcode/internal/session"
 	"github.com/solosw/solcode/internal/tool"
+	"github.com/solosw/solcode/internal/trigger"
 )
 
 type mailboxRunner func(context.Context, agent.AgentConfig) agent.AgentResult
@@ -118,6 +122,192 @@ func TestAgentMessagesIdleCheckpointDedupAndReceipt(t *testing.T) {
 	}
 }
 
+type eventClient struct {
+	mailboxClient
+	inspect func(context.Context)
+}
+
+func (c *eventClient) Create(ctx context.Context, req cpanthropic.MessageRequest) (*sdk.Message, error) {
+	c.inspect(ctx)
+	return c.mailboxClient.Create(ctx, req)
+}
+
+func TestSessionEventsDoneHookWakesOnlyOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash command")
+	}
+	a, client, _ := mailboxApp(t)
+	dir := a.Config.WorkDir
+	a.Hooks = hook.NewRuntime(hook.Config{Events: map[hook.EventName][]hook.MatcherConfig{hook.EventDone: {{Hooks: []hook.CommandConfig{{Command: `echo '{"emit":{"prompt":"verify"}}'`}}}}}})
+	detach, err := a.AttachSessionTriggers("main", dir, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detach()
+	if _, err = a.RunPromptWithSession(t.Context(), "main", "start", dir, 1); err != nil {
+		t.Fatal(err)
+	}
+	event, ok := a.NextSessionTrigger("main", dir)
+	if !ok || event.Name != "Done" || event.Source != "hook" {
+		t.Fatal(event)
+	}
+	if _, err = a.RunSessionTrigger(t.Context(), event, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.NextSessionTrigger("main", dir); ok || client.calls.Load() != 2 {
+		t.Fatal("hook loop or missing delivery")
+	}
+}
+
+func TestSessionEventsRequireConcreteInputAndSerialize(t *testing.T) {
+	a, _, _ := mailboxApp(t)
+	dir := a.Config.WorkDir
+	if err := os.WriteFile(filepath.Join(dir, "private.txt"), []byte("secret text"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var wakes atomic.Int32
+	detach, err := a.AttachSessionTriggers("main", dir, func() { wakes.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detach()
+	var sources []string
+	client := &eventClient{inspect: func(ctx context.Context) {
+		event, ok := trigger.Current(ctx)
+		if !ok || event.ID == "" || event.SessionID != "main" || event.WorkDir != dir {
+			t.Fatalf("missing event: %+v", event)
+		}
+		sources = append(sources, event.Source)
+		if event.Source == "user" {
+			for _, source := range []string{"hook", "custom"} {
+				if err := trigger.Emit(ctx, source, "ready", "/swarm inspect @private.txt now"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, ok := a.NextSessionTrigger("main", dir); ok {
+				t.Fatal("automatic run overlapped active user run")
+			}
+		} else if err := trigger.Emit(ctx, "custom", "again", "recursive prompt"); err == nil {
+			t.Fatal("recursive wake")
+		}
+	}}
+	a.Engine = engine.NewEngine(engine.Config{Client: client, ModelName: "test", MaxTurns: 1})
+	if _, ok := a.NextSessionTrigger("main", dir); ok {
+		t.Fatal("empty attachment created an input")
+	}
+	if _, err := a.RunPromptWithSession(t.Context(), "main", "   ", dir, 1); err == nil || client.calls.Load() != 0 {
+		t.Fatal("empty input started model")
+	}
+	if result, err := a.RunPromptWithSession(t.Context(), "main", "start", dir, 1); err != nil || result.Error != "" {
+		t.Fatalf("%v %s", err, result.Error)
+	}
+	if wakes.Load() < 2 {
+		t.Fatal("missing wake notification")
+	}
+	for _, source := range []string{"hook", "custom"} {
+		event, ok := a.NextSessionTrigger("main", dir)
+		if !ok || event.Source != source || event.Name != "ready" {
+			t.Fatalf("wrong trigger: %+v", event)
+		}
+		if _, ok := a.NextSessionTrigger("main", dir); ok {
+			t.Fatal("claimed twice")
+		}
+		altered := event
+		altered.Prompt = "override"
+		if _, err := a.RunSessionTrigger(t.Context(), altered, 1); err == nil {
+			t.Fatal("accepted changed event")
+		}
+		result, err := a.RunSessionTrigger(t.Context(), event, 1)
+		if err != nil || result.Error != "" {
+			t.Fatalf("%v %s", err, result.Error)
+		}
+		if _, err := a.RunSessionTrigger(t.Context(), event, 1); err == nil {
+			t.Fatal("replayed completed event")
+		}
+	}
+	if _, ok := a.NextSessionTrigger("main", dir); ok || !slices.Equal(sources, []string{"user", "hook", "custom"}) {
+		t.Fatalf("unexpected event loop: %v", sources)
+	}
+	current, err := a.Sessions.Load(t.Context(), "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(current.Messages)
+	if err != nil || strings.Contains(string(encoded), "secret text") || !strings.Contains(string(encoded), "@private.txt") {
+		t.Fatalf("event data expanded: %s, %v", encoded, err)
+	}
+}
+
+func TestSessionEventsBoundedScopedAndCancelled(t *testing.T) {
+	a, _, _ := mailboxApp(t)
+	dir := a.Config.WorkDir
+	detach, err := a.AttachSessionTriggers("main", dir, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detach()
+	other := t.TempDir()
+	release, err := a.AttachSessionTriggers("main", other, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, unbind, err := a.bindSessionTriggers(t.Context(), "main", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"  ", strings.Repeat("x", 16385)} {
+		if trigger.Emit(ctx, "custom", "bad", p) == nil {
+			t.Fatal("invalid prompt")
+		}
+	}
+	if _, err := trigger.Schedule(ctx, "custom", trigger.Spec{Name: "pending", Prompt: "cancel me", Cron: "@once 3600000ms"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 64 {
+		if err := trigger.Emit(ctx, "custom", fmt.Sprintf("test%d", i), "check"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if trigger.Emit(ctx, "hook", "full", "extra") == nil {
+		t.Fatal("queue overflow accepted")
+	}
+	unbind()
+	if _, ok := a.NextSessionTrigger("main", other); ok {
+		t.Fatal("cross-project event leak")
+	}
+	first, ok := a.NextSessionTrigger("main", dir)
+	if !ok {
+		t.Fatal("missing event")
+	}
+	a.FailSessionTrigger(first, nil)
+	retry, ok := a.NextSessionTrigger("main", dir)
+	if !ok || retry != first {
+		t.Fatal("busy claim lost event")
+	}
+	if err := a.CancelSessionTriggers("main", dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RunSessionTrigger(t.Context(), first, 1); err == nil {
+		t.Fatal("cancelled claim ran")
+	}
+	resumed, end, err := a.bindSessionTriggers(t.Context(), "main", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := trigger.List(resumed); err != nil || len(pending) != 0 {
+		t.Fatalf("cancelled schedule remained active: %+v, %v", pending, err)
+	}
+	end()
+	if _, ok := a.NextSessionTrigger("main", dir); ok {
+		t.Fatal("cancel did not clear queue")
+	}
+	detach()
+	if trigger.Emit(context.WithoutCancel(resumed), "hook", "stale", "test") == nil {
+		t.Fatal("detached scheduler accepted event")
+	}
+}
+
 type failingMailboxSessionStore struct {
 	session.Store
 	fail bool
@@ -185,7 +375,7 @@ func TestAgentMessagesBusyCancelAndScope(t *testing.T) {
 	if err := a.CancelSessionTriggers("main", a.Config.WorkDir); err != nil {
 		t.Fatal(err)
 	}
-	if ctx.Err() != context.Canceled {
+	if ctx.Err() != context.Canceled || !errors.Is(context.Cause(ctx), trigger.ErrUserCancel) {
 		t.Fatal("active main was not cancelled")
 	}
 	unbind()

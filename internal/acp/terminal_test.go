@@ -14,8 +14,10 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/anthropics/anthropic-sdk-go"
 	"github.com/solosw/solcode/internal/config"
 	"github.com/solosw/solcode/internal/permission"
+	"github.com/solosw/solcode/internal/session"
 	"github.com/solosw/solcode/internal/tool"
 )
 
@@ -117,6 +119,54 @@ func TestACPTerminalCapabilityGate(t *testing.T) {
 	}
 	if client.server.terminalRunner(sess, true) == nil {
 		t.Fatal("terminal capability ignored")
+	}
+}
+
+func TestBashActivityTitles(t *testing.T) {
+	client, sess := newTerminalSession(t)
+	cases := []struct{ name, id, input, title string }{
+		{"Bash", "one", `{"command":"echo one","description":" 查看  状态 "}`, "查看 状态"},
+		{"Bash", "two", `{"command":"echo two","description":"运行测试"}`, "运行测试"},
+		{"Bash", "old", `{"command":"echo old"}`, "Bash"},
+		{"BatchTool", "batch", `{"operations":[{"tool":"Bash","input":{"command":"pwd","description":"确认目录"}},{"tool":"Bash","input":{"command":"ls","description":"列出文件"}}]}`, "确认目录 · 列出文件"},
+		{"BatchTool", "ptc", `{"code":"await tools.Bash({command:'pwd'})","description":"查看目录"}`, "查看目录"},
+	}
+	for _, tc := range cases {
+		input := json.RawMessage(tc.input)
+		client.server.emitToolStart(sess, tc.name, input, tc.id)
+		history := sessionHistoryUpdates(&session.Session{Messages: []sdk.MessageParam{sdk.NewAssistantMessage(sdk.NewToolUseBlock(tc.id, input, tc.name))}})
+		if len(history) != 1 || history[0].Title != tc.title || string(history[0].RawInput) != tc.input {
+			t.Fatalf("%s replay %+v", tc.id, history)
+		}
+	}
+	for i := len(cases) - 1; i >= 0; i-- {
+		tc := cases[i]
+		client.server.emitToolDone(sess, tc.name, "result", i == 1, tc.id)
+	}
+	waitFor(t, func() bool {
+		n := 0
+		for _, p := range client.snapshot() {
+			if p.Update.ToolCallID != "" {
+				n++
+			}
+		}
+		return n >= 2*len(cases)
+	})
+	for _, tc := range cases {
+		count := 0
+		for _, p := range client.snapshot() {
+			u := p.Update
+			if u.ToolCallID != tc.id {
+				continue
+			}
+			count++
+			if u.Title != tc.title || u.Kind != toolKind(tc.name) {
+				t.Fatalf("%s got %+v", tc.id, u)
+			}
+		}
+		if count != 2 {
+			t.Fatalf("%s updates %d", tc.id, count)
+		}
 	}
 }
 

@@ -22,6 +22,41 @@ func testSocketPath(t *testing.T) string {
 	return filepath.Join(dir, "s.sock")
 }
 
+func TestServeKeepsPendingEventsAlive(t *testing.T) {
+	path := testSocketPath(t)
+	var pending atomic.Bool
+	pending.Store(true)
+	done := make(chan error, 1)
+	checked := make(chan struct{}, 1)
+	go func() {
+		done <- ServeWithActivity(t.Context(), path, 10*time.Millisecond, func() bool {
+			active := pending.Load()
+			select {
+			case checked <- struct{}{}:
+			default:
+			}
+			return active
+		}, func(context.Context, net.Conn) {})
+	}()
+	select {
+	case <-checked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing idle check")
+	}
+	if !Status(t.Context(), path) {
+		t.Fatal("exited with a timer")
+	}
+	pending.Store(false)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not exit after final event")
+	}
+}
+
 func TestServeDialMultipleClientsAndStop(t *testing.T) {
 	path := testSocketPath(t)
 	ctx, cancel := context.WithCancel(context.Background())

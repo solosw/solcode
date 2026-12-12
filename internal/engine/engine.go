@@ -19,6 +19,7 @@ import (
 	"github.com/solosw/solcode/internal/projectindex"
 	"github.com/solosw/solcode/internal/skill"
 	"github.com/solosw/solcode/internal/tool"
+	"github.com/solosw/solcode/internal/trigger"
 )
 
 type Model interface {
@@ -257,6 +258,8 @@ func orderedSkillRoots(active string, roots []string) []string {
 }
 
 type RunRequest struct {
+	// HostTerminal defers global lifecycle hooks until the host finishes retries.
+	HostTerminal    bool
 	Compression     *contextcompression.State
 	WorkingSet      json.RawMessage
 	Checkpoint      func(agent.Checkpoint) error
@@ -294,7 +297,7 @@ func (e *Engine) Run(ctx context.Context, cfg agent.AgentConfig) agent.AgentResu
 	return e.RunWithHistory(ctx, RunRequest{AgentConfig: cfg}).AgentResult
 }
 
-func (e *Engine) RunWithHistory(ctx context.Context, req RunRequest) RunResult {
+func (e *Engine) RunWithHistory(ctx context.Context, req RunRequest) (result RunResult) {
 	if req.AgentConfig.Role == "" || req.AgentConfig.Role == agent.AgentRoleMain {
 		if group, ok := agent.SwarmFromContext(ctx); ok {
 			req.AgentConfig.ProjectDir = group.ProjectDir
@@ -303,21 +306,20 @@ func (e *Engine) RunWithHistory(ctx context.Context, req RunRequest) RunResult {
 		}
 	}
 	e = e.forRun()
+	life := newLifecycle(ctx, e.config.Hooks, req)
+	defer func() { life.finish(result, req.HostTerminal || req.CompactOnly) }()
 	if e.config.Client == nil && e.config.Model != nil {
-		return e.runLegacyModel(ctx, req)
+		result = e.runLegacyModel(ctx, req, life)
+		life.delta(false, result.AgentResult.Output)
+		return result
 	}
-	return e.runMessagesLoop(ctx, req)
+	return e.runMessagesLoop(ctx, req, life)
 }
 
-func (e *Engine) runLegacyModel(ctx context.Context, req RunRequest) RunResult {
+func (e *Engine) runLegacyModel(ctx context.Context, req RunRequest, life *lifecycle) RunResult {
 	cfg := req.AgentConfig
 	messages := append([]sdk.MessageParam(nil), req.Messages...)
-	prompt := cfg.Prompt
-	prompt, blocked, errText := e.runUserPromptHook(ctx, cfg, prompt)
-	// Plan-mode instructions live in dynamic context messages
-	// (ModeInstructions), never in the user prompt text or the system prefix.
-	prompt = permission.StripPlanModePrompt(prompt)
-	userMsg, modelText := userMessageFromPrompt(prompt, cfg.WorkDir)
+	userMsg, modelText, blocked, errText := e.promptInput(ctx, cfg)
 	if !req.SkipPrompt {
 		messages = append(messages, userMsg)
 	}
@@ -333,6 +335,7 @@ func (e *Engine) runLegacyModel(ctx context.Context, req RunRequest) RunResult {
 	if cfg.RoleInstructions != "" {
 		modelText = cfg.RoleInstructions + "\n\n" + modelText
 	}
+	life.emit(hook.Event{Name: hook.EventBeforeModelCall})
 	response, err := e.config.Model.Send(ctx, ModelRequest{
 		Prompt:  modelText,
 		WorkDir: cfg.WorkDir,
@@ -346,7 +349,7 @@ func (e *Engine) runLegacyModel(ctx context.Context, req RunRequest) RunResult {
 	return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Output: response.Text}, Messages: messages}
 }
 
-func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result RunResult) {
+func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *lifecycle) (result RunResult) {
 	cfg := runReq.AgentConfig
 	if e.config.Client == nil {
 		return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: "engine has no anthropic client"}}
@@ -363,21 +366,14 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			result.Compression = compression
 		}
 	}()
-	prompt := cfg.Prompt
-	prompt, blocked, errText := e.runUserPromptHook(ctx, cfg, prompt)
-	// Plan-mode instructions live in dynamic context messages
-	// (ModeInstructions), never in the user prompt text or the system prefix.
-	// Also strip any historical plan-mode prefix from older sessions / mode switches.
-	prompt = permission.StripPlanModePrompt(prompt)
-	userMsg, modelText := userMessageFromPrompt(prompt, cfg.WorkDir)
+	userMsg, modelText, blocked, errText := e.promptInput(ctx, cfg)
+	prompt := modelText
 	if !runReq.SkipPrompt {
 		messages = append(messages, userMsg)
 	}
 	if blocked || errText != "" {
 		return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: errText, NoRetry: true}, Messages: messages}
 	}
-	// modelText is the expanded text used for local token estimation.
-	prompt = modelText
 	// Discover candidate repository files locally, without spending an LLM turn.
 	// Paths are advisory: code contents still have to be read with BatchTool.
 	if cfg.Role == "" || cfg.Role == agent.AgentRoleMain {
@@ -485,8 +481,14 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			return wake, questions
 		}
 	}
+	backgroundDone := func(name, output string, isError bool, toolUseID string) {
+		life.toolDone(name, output, isError, toolUseID)
+		if e.config.OnToolDone != nil {
+			e.config.OnToolDone(name, output, isError, toolUseID)
+		}
+	}
 	defer func() {
-		for _, notification := range background.abort(e.config.OnToolDone) {
+		for _, notification := range background.abort(backgroundDone) {
 			result.Messages = append(result.Messages, sdk.NewUserMessage(sdk.NewTextBlock(notification)))
 		}
 	}()
@@ -496,9 +498,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			if !skipBashWake || name != tool.BashToolName {
 				completed++
 			}
-			if e.config.OnToolDone != nil {
-				e.config.OnToolDone(name, output, isError, toolUseID)
-			}
+			backgroundDone(name, output, isError, toolUseID)
 		})
 		if e.config.AgentEventSource != nil {
 			agentNotifications := e.config.AgentEventSource.DrainAgentNotifications(parentScope)
@@ -550,6 +550,19 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 	drainAgentMessages := func() (int, error) {
 		return e.receiveAgentMessages(ctx, messageConfig, &runReq, &messages, workingSet, runUsage)
 	}
+	seenQuestions := map[string]bool{}
+	drainQuestions := func() int {
+		count := 0
+		for _, notification := range agentEvents.PendingParentQuestions(ctx, parentScope) {
+			if notification == "" || seenQuestions[notification] {
+				continue
+			}
+			seenQuestions[notification] = true
+			messages = append(messages, sdk.NewUserMessage(sdk.NewTextBlock(notification)))
+			count++
+		}
+		return count
+	}
 	// Subscribe before draining: completion/questions cannot be lost between
 	// an empty mailbox check and sleeping. Model calls remain on this loop.
 	waitForAgentEvent := func() (int, error) {
@@ -570,6 +583,9 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 				return 0, err
 			}
 			injected := drainBackground(false) + drainQueuedPrompts() + messageCount
+			if injected == 0 && questions {
+				injected = drainQuestions()
+			}
 			if injected > 0 || questions || (!live && !background.hasPending()) {
 				return injected, nil
 			}
@@ -762,8 +778,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 		}
 		messages = dynamic.append(messages, builder, runReq, workingSetTaskChanged)
 		workingSetTaskChanged = false
-		// Overlays are now durable messages; Build must not add a transient copy
-		// before the latest user/tool_result message on every request.
+		// Only recall is request-local. Other overlays are already in history.
 		requestBuilder := builder
 		requestBuilder.ModeInstructions = ""
 		requestBuilder.AgentInstructions = ""
@@ -772,15 +787,16 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 		requestBuilder.WorkingSet = ""
 		requestBuilder.EfficiencyNote = ""
 		buildReq := BuildRequest{
-			Model:        modelName,
-			MaxTokens:    e.config.MaxTokens,
-			WorkDir:      cfg.WorkDir,
-			Messages:     messages,
-			Tools:        tools,
-			Thinking:     e.config.Thinking,
-			ThinkingText: e.config.ThinkingText,
-			Effort:       e.config.Effort,
-			Stream:       e.config.Stream,
+			Model:         modelName,
+			MemoryContext: runReq.MemoryContext,
+			MaxTokens:     e.config.MaxTokens,
+			WorkDir:       cfg.WorkDir,
+			Messages:      messages,
+			Tools:         tools,
+			Thinking:      e.config.Thinking,
+			ThinkingText:  e.config.ThinkingText,
+			Effort:        e.config.Effort,
+			Stream:        e.config.Stream,
 		}
 		windowTrimmed := false
 		trimWindow := func(rejected bool) error {
@@ -806,7 +822,10 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			compression = staged
 			runReq.Compression = staged
 			messages, buildReq.Messages = next, next
-			runReq.SessionSummary, runReq.ProjectKnowledge, runReq.MemoryContext = "", "", nil
+			runReq.SessionSummary, runReq.ProjectKnowledge = "", ""
+			if runReq.RefreshMemory == nil {
+				runReq.MemoryContext, buildReq.MemoryContext = nil, nil
+			}
 			dynamic = newDynamicContext(next)
 			efficiency = NewRequestEfficiencyController()
 			efficiency.BeginTurn(turn)
@@ -878,6 +897,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			}
 			forceCompress = false
 		}
+		life.emit(hook.Event{Name: hook.EventBeforeModelCall})
 		req := requestBuilder.Build(buildReq)
 		if forceCompress {
 			req.ForceTool = tool.CompressToolName
@@ -910,7 +930,9 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 		if forceCompress {
 			message, err = e.createForcedCompression(ctx, req, requestBuilder.EstimateContextTokens(buildReq), forcedCompressionTimeout)
 		} else {
+			life.bind(&req)
 			message, err = e.config.Client.Create(ctx, req)
+			life.response(message)
 		}
 		if err != nil {
 			if contextLimitError(err) && contextWindowRetries < 3 && ctx.Err() == nil {
@@ -1013,19 +1035,19 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 					return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: fmt.Sprintf("max turns reached: %d; child work remains pending", turnLimit)}, Messages: messages}
 				}
 				if questions {
-					// A final-text response cannot abandon a child awaiting input.
-					for _, notification := range agentEvents.PendingParentQuestions(ctx, parentScope) {
-						messages = append(messages, sdk.NewUserMessage(sdk.NewTextBlock(notification)))
+					if drainQuestions() > 0 {
+						continue
 					}
 				} else {
 					if e.config.OnStatus != nil {
 						e.config.OnStatus("Waiting for child question or background completion")
 					}
-					if _, err := waitForAgentEvent(); err != nil {
+					if n, err := waitForAgentEvent(); err != nil {
 						return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: err.Error()}, Messages: messages}
+					} else if n > 0 {
+						continue
 					}
 				}
-				continue
 			}
 			e.runStopHook(ctx, cfg)
 			return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Output: finalText}, Messages: messages}
@@ -1259,6 +1281,9 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 			apiResult := toolResultToAPI(use.ID, toolResult)
 			text := apiResult.Text
 			isError := apiResult.IsError
+			if !toolResult.Background {
+				life.toolDone(use.Name, text, isError, use.ID)
+			}
 			if isMain && !toolResult.Background && e.config.OnToolDone != nil {
 				// UI gets caption text only — never dump base64 image payloads.
 				e.config.OnToolDone(use.Name, text, isError, use.ID)
@@ -1305,6 +1330,15 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest) (result
 		return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Output: finalText}, Messages: messages}
 	}
 	return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: fmt.Sprintf("max turns reached: %d", turnLimit)}, Messages: messages}
+}
+
+func (e *Engine) promptInput(ctx context.Context, cfg agent.AgentConfig) (sdk.MessageParam, string, bool, string) {
+	if event, ok := trigger.Current(ctx); ok && event.Source != "user" && (cfg.Role == "" || cfg.Role == agent.AgentRoleMain) {
+		return sdk.NewUserMessage(sdk.NewTextBlock(cfg.Prompt)), cfg.Prompt, false, ""
+	}
+	prompt, blocked, errText := e.runUserPromptHook(ctx, cfg, cfg.Prompt)
+	msg, text := userMessageFromPrompt(permission.StripPlanModePrompt(prompt), cfg.WorkDir)
+	return msg, text, blocked, errText
 }
 
 // userMessageFromPrompt expands @path attachments (inlining text files and

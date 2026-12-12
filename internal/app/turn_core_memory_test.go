@@ -27,14 +27,16 @@ func newTestMemoryRuntime(t *testing.T, workDir string) *memoryRuntime {
 func TestRetrieveTurnMemoryHonorsCrossSessionConsent(t *testing.T) {
 	work := t.TempDir()
 	runtime := newTestMemoryRuntime(t, work)
+	ids := map[string]string{}
 	for _, entry := range []struct{ sessionID, content string }{
 		{"main", "Project Go tests use table-driven fixtures."},
 		{"other", "Project Go tests include foreign-session benchmarks."},
 	} {
-		_, err := runtime.remember(t.Context(), semanticLayer, runtime.scope(work, entry.sessionID, semanticLayer), gomemory.KindFact, entry.content, nil, []gomemory.SourceRef{{ID: entry.sessionID, Role: "session"}})
+		record, err := runtime.remember(t.Context(), semanticLayer, runtime.scope(work, entry.sessionID, semanticLayer), gomemory.KindFact, entry.content, nil, []gomemory.SourceRef{{ID: entry.sessionID, Role: "session"}})
 		if err != nil {
 			t.Fatal(err)
 		}
+		ids[entry.sessionID] = record.Ref.ID
 	}
 	application := &App{Config: config.Config{WorkDir: work, Memory: config.MemoryConfig{Enabled: true}}, memory: runtime}
 	current := session.NewSession("main", work, "test-model")
@@ -46,12 +48,12 @@ func TestRetrieveTurnMemoryHonorsCrossSessionConsent(t *testing.T) {
 		}
 		var text strings.Builder
 		for _, item := range items {
-			text.WriteString(item.Content)
+			text.WriteString(item.Source)
 		}
-		if !strings.Contains(text.String(), "table-driven") {
+		if !strings.Contains(text.String(), ids["main"]) {
 			t.Fatalf("own memory missing: %#v", items)
 		}
-		if got := strings.Contains(text.String(), "foreign-session"); got != allowed {
+		if got := strings.Contains(text.String(), ids["other"]); got != allowed {
 			t.Fatalf("cross-session allowed=%v, items=%#v", allowed, items)
 		}
 	}

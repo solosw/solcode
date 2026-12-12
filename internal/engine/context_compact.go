@@ -45,7 +45,7 @@ func (e *Engine) createForcedCompression(ctx context.Context, req cpanthropic.Me
 			e.config.OnStatus(fmt.Sprintf("Compacting... receiving summary (%d bytes, %s)", received, time.Since(started).Round(time.Second)))
 		}
 	}
-	req.OnTextDelta, req.OnThinkingDelta, req.OnToolInputDelta = progress, progress, progress
+	req.OnTextDelta, req.OnThinkingDelta, req.OnToolInputDelta = progress, progress, func(_, _, delta string) { progress(delta) }
 	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	message, err := e.config.Client.Create(requestCtx, req)

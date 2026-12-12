@@ -30,6 +30,7 @@ var coreToolNames = map[string]bool{
 	tool.ModeSwitchToolName:  true,
 	"LSP":                    true,
 	tool.TaskToolName:        true,
+	tool.EventToolName:       true,
 	tool.TodoWriteToolName:   true,
 	tool.ToolSearchToolName:  true,
 	tool.SkillToolName:       true,

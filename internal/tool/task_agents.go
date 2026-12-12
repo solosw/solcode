@@ -99,7 +99,7 @@ func (t *taskTool) manage(ctx context.Context, uctx *UseContext, params TaskPara
 		return encode(questions)
 	}
 	if params.Action == "list" {
-		records, err := t.coordinator.Records(ctx, scope)
+		records, err := t.coordinator.ReplayRecords(ctx, scope)
 		if err != nil {
 			return ErrorResult(err.Error()), nil
 		}

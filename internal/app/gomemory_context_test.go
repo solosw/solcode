@@ -40,17 +40,17 @@ func storeMemoryContextTestItem(t *testing.T, a *App, workDir, sessionID, layer,
 
 func checkMemoryContextBounds(t *testing.T, items []engine.ContextItem, budget, limit int) {
 	t.Helper()
-	if len(items) > limit {
+	if len(items) > min(limit, 4) {
 		t.Fatalf("%d entries exceed limit %d", len(items), limit)
 	}
 	cost := 0
 	for _, item := range items {
 		cost += len([]rune(item.Content)) + len([]rune(item.Source)) + len([]rune(item.Title)) + 10
-		if len([]rune(item.Content)) > 160 || item.Source == "" {
+		if len([]rune(item.Content)) > 80 || item.Source == "" {
 			t.Fatalf("invalid candidate index: %+v", item)
 		}
 	}
-	if cost > budget {
+	if cost > budget || engine.MemoryContextTokens(items) > min(512, budget) {
 		t.Fatalf("context cost %d exceeds budget %d: %+v", cost, budget, items)
 	}
 }
@@ -69,7 +69,7 @@ func TestGomemoryContextFullWorkingSetDoesNotStarveOtherLayers(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkMemoryContextBounds(t, items, 2000, 8)
-	if len(items) != 8 {
+	if len(items) != 4 {
 		t.Fatalf("unused result slots: %+v", items)
 	}
 	seen := map[string]bool{}
@@ -98,7 +98,7 @@ func TestGomemoryContextInjectsSummaryNotFullWorkingText(t *testing.T) {
 	seen := map[string]bool{}
 	for _, item := range items {
 		seen[item.Title] = true
-		if item.Title == workingLayer && (item.Content == original || item.Source != working.Ref.ID || !strings.HasSuffix(item.Content, "…")) {
+		if item.Title == workingLayer && (strings.Contains(item.Content, "工作内容") || item.Source != working.Ref.ID || item.Content == "") {
 			t.Fatalf("working injection not shortened: %+v", item)
 		}
 	}
@@ -117,7 +117,7 @@ func TestGomemoryContextReusesUnusedLayerBudgetsAndSlots(t *testing.T) {
 		current := memoryContextTestSession(a, 550, 8)
 		storeMemoryContextTestItem(t, a, a.Config.WorkDir, "current", workingLayer, "w")
 		fact := "release " + strings.Repeat("x", 140)
-		storeMemoryContextTestItem(t, a, a.Config.WorkDir, "current", semanticLayer, fact)
+		record := storeMemoryContextTestItem(t, a, a.Config.WorkDir, "current", semanticLayer, fact)
 		storeMemoryContextTestItem(t, a, a.Config.WorkDir, "current", proceduralLayer, "release")
 		items, err := a.retrieveGomemoryContext(t.Context(), "release", current)
 		if err != nil {
@@ -126,7 +126,7 @@ func TestGomemoryContextReusesUnusedLayerBudgetsAndSlots(t *testing.T) {
 		checkMemoryContextBounds(t, items, 550, 8)
 		found := false
 		for _, item := range items {
-			if item.Content == fact {
+			if item.Source == record.Ref.ID && !strings.Contains(item.Content, "release") {
 				found = true
 			}
 		}
@@ -145,7 +145,7 @@ func TestGomemoryContextReusesUnusedLayerBudgetsAndSlots(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkMemoryContextBounds(t, items, 1000, 5)
-		if len(items) != 5 {
+		if len(items) != 4 {
 			t.Fatalf("unused slots were not reused: %+v", items)
 		}
 	})
@@ -258,7 +258,22 @@ func TestGomemoryContextPrefersSummaryAndNeverIncludesProjectRules(t *testing.T)
 	}
 }
 
-func TestGomemoryContextInvalidSummaryFallsBackToBoundedPreview(t *testing.T) {
+func TestMemoryIndexNoBodyOrGraphFallback(t *testing.T) {
+	for _, body := range []string{"short private fact", `{"prompt":"private request","response":"short answer"}`} {
+		encoded, _ := json.Marshal(body)
+		record := gomemory.Memory{Content: body, Kind: gomemory.KindRaw, Attributes: map[string]json.RawMessage{"summary": encoded, "graph_path": json.RawMessage(`"hidden graph path"`), "turn": json.RawMessage("23")}}
+		if got := memoryIndexSummary(record); got != "Completed turn 23" {
+			t.Fatalf("body exposed %q", got)
+		}
+		record.Attributes["summary"], _ = json.Marshal(strings.Repeat("索引", 100))
+		got := memoryIndexSummary(record)
+		if len([]rune(got)) != 80 || !strings.HasSuffix(got, "…") {
+			t.Fatalf("summary not bounded: %s", got)
+		}
+	}
+}
+
+func TestGomemoryContextInvalidSummaryFallsBackToMetadata(t *testing.T) {
 	a := newMemoryWriterApp(t)
 	current := memoryContextTestSession(a, 2000, 8)
 	body := "release " + strings.Repeat("正文\n", 200)
@@ -270,7 +285,7 @@ func TestGomemoryContextInvalidSummaryFallsBackToBoundedPreview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 1 || items[0].Source != item.Ref.ID || strings.Contains(items[0].Content, "\n") || len([]rune(items[0].Content)) > 160 || !strings.HasSuffix(items[0].Content, "…") {
+	if len(items) != 1 || items[0].Source != item.Ref.ID || items[0].Content != string(item.Kind) {
 		t.Fatalf("invalid bounded preview: %+v", items)
 	}
 }
@@ -279,11 +294,16 @@ func TestGomemoryContextPreservesAuthorizationAndWorkspaceScope(t *testing.T) {
 	a := newMemoryWriterApp(t)
 	current := memoryContextTestSession(a, 2000, 8)
 	workspace := t.TempDir()
+	allowed := map[string]bool{}
 	current.Metadata.WorkDir = workspace
 	for _, layer := range []string{workingLayer, semanticLayer, proceduralLayer, episodicLayer} {
-		storeMemoryContextTestItem(t, a, workspace, "current", layer, "release own "+layer)
+		own := storeMemoryContextTestItem(t, a, workspace, "current", layer, "release own "+layer)
+		allowed[own.Ref.ID] = false
 		storeMemoryContextTestItem(t, a, a.Config.WorkDir, "current", layer, "release WRONG_WORKSPACE "+layer)
-		storeMemoryContextTestItem(t, a, workspace, "other", layer, "release OTHER_SESSION "+layer)
+		foreign := storeMemoryContextTestItem(t, a, workspace, "other", layer, "release OTHER_SESSION "+layer)
+		if layer != workingLayer {
+			allowed[foreign.Ref.ID] = true
+		}
 	}
 	for _, cross := range []bool{false, true} {
 		current.Metadata.CrossSessionMemory = &cross
@@ -292,23 +312,27 @@ func TestGomemoryContextPreservesAuthorizationAndWorkspaceScope(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkMemoryContextBounds(t, items, 2000, 8)
-		foreign := false
 		for _, item := range items {
-			if strings.Contains(item.Content, "WRONG_WORKSPACE") {
-				t.Fatalf("wrong workspace leaked: %+v", items)
-			}
-			if strings.Contains(item.Content, "OTHER_SESSION") {
-				if !cross || item.Title == workingLayer {
-					t.Fatalf("unauthorized session leaked: %+v", items)
-				}
-				foreign = true
+			foreign, ok := allowed[item.Source]
+			if !ok || foreign && !cross || strings.Contains(item.Content, "release") {
+				t.Fatalf("unauthorized candidate: %+v", item)
 			}
 		}
-		if cross && !foreign {
-			t.Fatalf("authorized project results were lost: %+v", items)
+		if len(items) != 4 {
+			t.Fatalf("missing authorized layers: %+v", items)
 		}
-		if !cross && len(items) != 4 {
-			t.Fatalf("own results starved by foreign records: %+v", items)
+		foreignMatches, err := a.retrieveGomemoryContext(t.Context(), "OTHER_SESSION", current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, item := range foreignMatches {
+			if allowed[item.Source] {
+				found = true
+			}
+		}
+		if found != cross {
+			t.Fatalf("foreign search cross=%v results=%+v", cross, foreignMatches)
 		}
 	}
 }

@@ -117,6 +117,7 @@ func (s *Server) emitSubagentProgress(root *acpSession, event tool.AgentProgress
 		// tool and progress payloads are no longer needed after the terminal event.
 		child.session.toolCalls = nil
 		child.session.toolCallsByID = nil
+		child.session.toolTitles = nil
 		child.session.toolTerminals = nil
 		child.session.lastToolInput = nil
 		child.session.agentToolCalls = nil

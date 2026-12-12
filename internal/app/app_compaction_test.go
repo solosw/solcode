@@ -335,7 +335,7 @@ func TestOptInBootstrapInjectsGomemory(t *testing.T) {
 	dir := t.TempDir()
 	cfg.WorkDir = dir
 	runtime := newTestMemoryRuntime(t, dir)
-	_, err := runtime.remember(t.Context(), semanticLayer, runtime.scope(dir, "other", semanticLayer), gomemory.KindPreference, "User prefers concise replies in Chinese.", nil, []gomemory.SourceRef{{ID: "other", Role: "session"}})
+	record, err := runtime.remember(t.Context(), semanticLayer, runtime.scope(dir, "other", semanticLayer), gomemory.KindPreference, "User prefers concise replies in Chinese.", nil, []gomemory.SourceRef{{ID: "other", Role: "session"}})
 	if err != nil {
 		t.Fatalf("seed memory: %v", err)
 	}
@@ -350,7 +350,7 @@ func TestOptInBootstrapInjectsGomemory(t *testing.T) {
 	}
 	found := false
 	for _, item := range items {
-		if item.Title == semanticLayer && strings.Contains(item.Content, "concise replies") {
+		if item.Title == semanticLayer && item.Source == record.Ref.ID && !strings.Contains(item.Content, "concise replies") {
 			found = true
 		}
 	}

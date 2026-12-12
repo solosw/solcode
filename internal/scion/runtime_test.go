@@ -13,8 +13,6 @@ import (
 	"testing"
 	"time"
 
-	scionagent "github.com/GoogleCloudPlatform/scion/pkg/agent"
-	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	scionruntime "github.com/GoogleCloudPlatform/scion/pkg/runtime"
 )
@@ -246,54 +244,10 @@ func TestNativeRuntimeArtifactsAndUnsupportedFeatures(t *testing.T) {
 	if err := rt.RemoveImage(t.Context(), rt.Executable()); !errors.Is(err, ErrUnsupported) {
 		t.Fatal(err)
 	}
-	if _, _, err := rt.DeliverMessage(t.Context(), "agent", &agentcontrol.DeliverRequest{}); !errors.Is(err, ErrUnsupported) {
-		t.Fatal(err)
-	}
 	cfg := testRunConfig(t, "worker", "run")
 	cfg.CommandArgs = []string{"override"}
 	if _, err := rt.Run(t.Context(), cfg); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("argument override: %v", err)
-	}
-}
-
-func TestNativeManagerUsesAcknowledgedNativeDelivery(t *testing.T) {
-	rt := testNativeRuntime(t)
-	var conn *Connection
-	delivered := false
-	manager := NewNativeManager(rt, func(ctx context.Context, agentID string, req *agentcontrol.DeliverRequest) (int, agentcontrol.DeliverResponse, error) {
-		if agentID != "worker" || req.Text == nil {
-			return 0, agentcontrol.DeliverResponse{}, fmt.Errorf("invalid delivery target or payload")
-		}
-		if err := conn.WriteJSONContext(ctx, map[string]any{"op": "deliver", "text": *req.Text}); err != nil {
-			return 0, agentcontrol.DeliverResponse{}, err
-		}
-		var ack map[string]any
-		if err := json.NewDecoder(conn.Stdout).Decode(&ack); err != nil {
-			return 0, agentcontrol.DeliverResponse{}, err
-		}
-		if ack["text"] != "hello worker" {
-			return 0, agentcontrol.DeliverResponse{}, fmt.Errorf("worker did not acknowledge text")
-		}
-		delivered = true
-		return 200, agentcontrol.DeliverResponse{Outcome: agentcontrol.OutcomeDelivered}, nil
-	})
-	defer manager.Close()
-	cfg := testRunConfig(t, "worker", "run")
-	id, err := rt.Run(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err = rt.Connection(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	if err := manager.Message(scionagent.WithDeliveryMessageID(ctx, "message-1"), "worker", "test-project", "hello worker", true); err != nil {
-		t.Fatal(err)
-	}
-	if !delivered {
-		t.Fatal("manager bypassed the native delivery handler")
 	}
 }
 

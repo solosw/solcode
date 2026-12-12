@@ -208,8 +208,8 @@ func (a *App) sessionAllowsCrossSessionMemoryInWorkDir(ctx context.Context, sess
 	if a == nil || a.Sessions == nil || strings.TrimSpace(sessionID) == "" {
 		return false
 	}
-	current, err := a.Sessions.LoadOrCreate(ctx, session.SessionID(sessionID), workDir, a.Config.Model)
-	if err != nil {
+	current, err := a.Sessions.Load(ctx, session.SessionID(sessionID))
+	if err != nil || current.Metadata.WorkDir == "" || projectMemoryID(current.Metadata.WorkDir) != projectMemoryID(workDir) {
 		return false
 	}
 	return sessionAllowsCrossSessionMemory(current)

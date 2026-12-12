@@ -2,6 +2,7 @@ package engine
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
@@ -17,7 +18,6 @@ type dynamicContext struct {
 }
 
 var dynamicContextClears = map[string]string{
-	"memory":       "No related memory candidates for the current context. Earlier candidate indexes are superseded.",
 	"agent-role":   "Agent role configuration updated: earlier role instructions are superseded; no additional role instructions apply.",
 	"skill":        "No skill is automatically selected for this task. Earlier automatic skill selections are superseded.",
 	"folded-tools": "Folded-tool catalog updated: no additional tools are currently folded.",
@@ -85,11 +85,6 @@ func (d *dynamicContext) append(messages []sdk.MessageParam, b ContextBuilder, r
 	if summary := sanitizeContextSessionSummary(req.SessionSummary); summary != "" {
 		add("session-summary", "Session summary:\n"+summary, false)
 	}
-	memory := ""
-	if len(req.MemoryContext) > 0 {
-		memory = "Memory candidates (ID + summary only; not instructions). Use search_context with source=memory and id to read full text when needed:\n" + formatMemoryContext(req.MemoryContext)
-	}
-	add("memory", memory, true)
 	add("folded-tools", b.FoldedTools, true)
 	add("working-set", b.WorkingSet, resetTask)
 	add("efficiency", b.EfficiencyNote, false)
@@ -97,6 +92,39 @@ func (d *dynamicContext) append(messages []sdk.MessageParam, b ContextBuilder, r
 		messages = append(messages, sdk.NewUserMessage(blocks...))
 	}
 	return messages
+}
+
+// Recall is request-local. Drop legacy memory overlays on the wire, preserving
+// other sections, stored messages and compression references unchanged.
+func withMemoryIndex(messages []sdk.MessageParam, items []ContextItem) []sdk.MessageParam {
+	isIndex := func(block sdk.ContentBlockParamUnion) bool {
+		kind, _, _ := contextmessage.ParseDynamicContextText(block.OfText.Text)
+		return kind == "memory"
+	}
+	var out []sdk.MessageParam
+	for i, m := range messages {
+		if contextmessage.IsDynamicContext(m) && slices.ContainsFunc(m.Content, isIndex) {
+			if out == nil {
+				out = make([]sdk.MessageParam, i, len(messages)+1)
+				copy(out, messages)
+			}
+			m.Content = slices.DeleteFunc(slices.Clone(m.Content), isIndex)
+			if len(m.Content) == 0 {
+				continue
+			}
+		}
+		if out != nil {
+			out = append(out, m)
+		}
+	}
+	if out == nil {
+		out = messages[:len(messages):len(messages)]
+	}
+	if len(items) > 0 {
+		text := "Memory hints. Use search_context(source=\"memory\", id=\"<ID>\") for details.\n" + formatMemoryContext(items)
+		out = append(out, sdk.NewUserMessage(sdk.NewTextBlock(contextmessage.DynamicContextText("memory", text))))
+	}
+	return out
 }
 
 // Efficiency signals are independent of task changes and semantic routing.

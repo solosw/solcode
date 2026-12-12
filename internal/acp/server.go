@@ -24,6 +24,7 @@ import (
 	"github.com/solosw/solcode/internal/session"
 	"github.com/solosw/solcode/internal/skill"
 	"github.com/solosw/solcode/internal/tool"
+	"github.com/solosw/solcode/internal/trigger"
 )
 
 type AppFactory func(cfg config.Config, opts ...app.Option) (*app.App, config.Config, error)
@@ -41,6 +42,7 @@ type StreamEmitter struct {
 }
 
 type Server struct {
+	events             *EventBackend
 	cfg                config.Config
 	timeout            time.Duration
 	maxTurns           int
@@ -63,29 +65,31 @@ type Server struct {
 }
 
 type acpSession struct {
-	id            string
-	diskID        string // persisted session id used by App.RunPromptWithSession
-	workDir       string
-	cfg           config.Config
-	application   *app.App
-	mu            sync.Mutex
-	cancel        context.CancelFunc
-	promptCtx     context.Context
-	prompting     bool
-	promptDone    chan struct{}
-	closing       bool
-	triggerID     string
-	triggerWake   chan struct{}
-	triggerStop   chan struct{}
-	triggerDetach func()
-	closeOnce     sync.Once
-	v2Prompts     []v2PromptRecord
-	v2Skills      map[string]skill.Definition
-	pendingConfig bool
-	configNotices []string
-	toolCalls     map[string]string
+	id               string
+	diskID           string // persisted session id used by App.RunPromptWithSession
+	workDir          string
+	cfg              config.Config
+	application      *app.App
+	mu               sync.Mutex
+	cancel           context.CancelFunc
+	promptCtx        context.Context
+	prompting        bool
+	promptDone       chan struct{}
+	closing          bool
+	triggerID        string
+	backendScheduler *trigger.Scheduler
+	triggerWake      chan struct{}
+	triggerStop      chan struct{}
+	triggerDetach    func()
+	closeOnce        sync.Once
+	v2Prompts        []v2PromptRecord
+	v2Skills         map[string]skill.Definition
+	pendingConfig    bool
+	configNotices    []string
+	toolCalls        map[string]string
 	// toolCallsByID maps model tool_use ids (and generated ACP ids) to ACP toolCallIds.
 	toolCallsByID map[string]string
+	toolTitles    map[string]string
 	// Retain terminal references when a later tool result replaces card content.
 	toolTerminals map[string][]ToolCallContent
 	// lastToolInput caches the most recent input per tool name for permission diffs.
@@ -173,9 +177,10 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriteCloser) error {
 			if err != nil {
 				_ = s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
 			} else if run != nil {
+				id := msg.ID
 				go func() {
 					if err := run(); err != nil {
-						_ = s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
+						_ = s.conn.ReplyError(id, JSONRPCInternalError, err.Error())
 					}
 				}()
 			}
@@ -218,6 +223,19 @@ func (s *Server) handle(ctx context.Context, msg jsonrpcMessage) error {
 		}
 	}
 	switch msg.Method {
+	case MethodPostEvent:
+		if err := s.requireInitialized(); err != nil {
+			return err
+		}
+		var p PostEventParams
+		if err := decodeParams(msg.Params, &p); err != nil {
+			return err
+		}
+		id, err := s.postEvent(ctx, p)
+		if err != nil {
+			return s.conn.ReplyError(msg.ID, JSONRPCInvalidParams, err.Error())
+		}
+		return s.conn.Reply(msg.ID, map[string]string{"eventId": id})
 	case MethodInitialize:
 		return s.handleInitialize(msg)
 	case MethodAuthenticate:
@@ -279,6 +297,8 @@ func (s *Server) handleInitialize(msg jsonrpcMessage) error {
 			MCPCapabilities: MCPCapabilities{HTTP: true},
 			PromptCapabilities: PromptCapabilities{
 				Image:           true,
+				Audio:           true,
+				Video:           true,
 				EmbeddedContext: true,
 			},
 		},
@@ -383,49 +403,52 @@ func (s *Server) handleSessionList(ctx context.Context, msg jsonrpcMessage) erro
 			return s.conn.ReplyError(msg.ID, JSONRPCInvalidParams, "cwd must be an absolute path")
 		}
 		applyWorkDir(&cfg, params.Cwd)
+	} else {
+		// The singleton startup directory is not the project of this connection.
+		s.mu.Lock()
+		roots := make([]*acpSession, 0, len(s.sessions))
+		for _, root := range s.sessions {
+			roots = append(roots, root)
+		}
+		s.mu.Unlock()
+		known := false
+		for _, root := range roots {
+			root.mu.Lock()
+			projectConfig, workDir := root.cfg, root.workDir
+			root.mu.Unlock()
+			if !filepath.IsAbs(workDir) || (known && !session.SameWorkDir(cfg.WorkDir, workDir)) {
+				return s.conn.ReplyError(msg.ID, JSONRPCInvalidParams, "cwd is required when the connection project is unknown or ambiguous")
+			}
+			if !known {
+				cfg = projectConfig
+				cfg.WorkDir = workDir
+				known = true
+			}
+		}
+		if !known {
+			return s.conn.ReplyError(msg.ID, JSONRPCInvalidParams, "cwd is required before opening a project session")
+		}
 	}
 	if cfg.Session.Dir == "" {
 		cfg.Session.Dir = config.DefaultSessionDir(cfg.WorkDir)
 	}
-	dirs := []string{cfg.Session.Dir}
-	if params.Cwd == "" && cfg.Session.Dir == config.DefaultSessionDir(cfg.WorkDir) {
-		projects := filepath.Join(config.UserStateDir(), "projects")
-		entries, err := os.ReadDir(projects)
-		if err != nil && !os.IsNotExist(err) {
-			return s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
-		}
-		dirs = append(dirs, config.DefaultSessionDir(""))
-		for _, entry := range entries {
-			if entry.IsDir() {
-				dirs = append(dirs, filepath.Join(projects, entry.Name(), "sessions"))
-			}
-		}
+	entries, err := session.NewFileStore(cfg.Session.Dir).ListSummaries(ctx)
+	if err != nil {
+		return s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
 	}
 	var metas []session.Metadata
-	seenDirs := make(map[string]bool, len(dirs))
-	for _, dir := range dirs {
-		if seenDirs[dir] {
+	for _, saved := range entries {
+		if saved.HasSubagent || !session.SameWorkDir(saved.Metadata.WorkDir, cfg.WorkDir) {
 			continue
 		}
-		seenDirs[dir] = true
-		entries, err := session.NewFileStore(dir).ListSummaries(ctx)
-		if err != nil {
-			return s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
-		}
-		for _, saved := range entries {
-			if saved.HasSubagent || !filepath.IsAbs(saved.Metadata.WorkDir) ||
-				(params.Cwd != "" && filepath.Clean(saved.Metadata.WorkDir) != filepath.Clean(params.Cwd)) {
+		if !saved.HasMessages {
+			// An accepted ACP v2 prompt can be replayable before the first transcript checkpoint.
+			prompts, _ := readV2Prompts(cfg.Session.Dir, string(saved.Metadata.ID))
+			if len(prompts) == 0 {
 				continue
 			}
-			if !saved.HasMessages {
-				// An accepted ACP v2 prompt can be replayable before the first transcript checkpoint.
-				prompts, _ := readV2Prompts(dir, string(saved.Metadata.ID))
-				if len(prompts) == 0 {
-					continue
-				}
-			}
-			metas = append(metas, saved.Metadata)
 		}
+		metas = append(metas, saved.Metadata)
 	}
 	sort.SliceStable(metas, func(i, j int) bool { return metas[i].UpdatedAt.After(metas[j].UpdatedAt) })
 	type listedSession struct {
@@ -533,6 +556,7 @@ func (s *Server) prepareSessionPrompt(ctx context.Context, msg jsonrpcMessage) (
 		cancel()
 		return nil, s.conn.ReplyError(msg.ID, JSONRPCInvalidRequest, "session is already prompting")
 	}
+	msg.Params = nil // Release inline attachment data before starting the turn.
 	return func() error {
 		return s.runSessionPrompt(runCtx, msg, sess, prompt, false)
 	}, nil
@@ -591,7 +615,7 @@ func (s *Server) runSessionPrompt(runCtx context.Context, msg jsonrpcMessage, se
 	if runPrompt == nil {
 		runPrompt = defaultPromptFunc
 	}
-	if event, ok := triggerEvent(runCtx); ok {
+	if event, ok := trigger.Current(runCtx); ok && event.Source != "user" {
 		runPrompt = func(ctx context.Context, application *app.App, _ string, _ string, _ string, maxTurns int, _ StreamEmitter) (agent.AgentResult, error) {
 			return application.RunSessionTrigger(ctx, event, maxTurns)
 		}
@@ -783,6 +807,10 @@ func (s *Server) createSession(ctx context.Context, id, cwd string, mcpServers [
 	if err != nil {
 		return nil, err
 	}
+	if err := application.SessionStart(ctx, id, cfg.WorkDir); err != nil {
+		_ = application.Close()
+		return nil, err
+	}
 	sess.cfg = cfg
 	sess.application = application
 	application.Permissions.SetAskFunc(func(toolName, description string) bool {
@@ -840,12 +868,23 @@ func (s *Server) loadPersistedSession(ctx context.Context, sess *acpSession, req
 		// Before the first prompt, older ACP sessions may have saved only
 		// configuration. Require that durable record before recovering an
 		// empty transcript; an unknown ID must still fail to load.
-		if _, configErr := os.Stat(sess.configStatePath()); configErr != nil {
+		data, configErr := os.ReadFile(sess.configStatePath())
+		if configErr != nil {
 			if os.IsNotExist(configErr) {
 				return nil, err
 			}
 			return nil, fmt.Errorf("read session configuration: %w", configErr)
 		}
+		var saved savedSessionConfig
+		if err := json.Unmarshal(data, &saved); err != nil {
+			return nil, fmt.Errorf("invalid saved session configuration: %w", err)
+		}
+		if !session.SameWorkDir(saved.WorkDir, sess.workDir) {
+			return nil, session.NotFoundError{ID: session.SessionID(sess.id)}
+		}
+	}
+	if loaded != nil && !session.SameWorkDir(loaded.Metadata.WorkDir, sess.workDir) {
+		return nil, session.NotFoundError{ID: session.SessionID(sess.id)}
 	}
 	if err := sess.restoreConfig(ctx); err != nil {
 		return nil, err
@@ -940,12 +979,19 @@ func (s *Server) emitToolStart(sess *acpSession, name string, input json.RawMess
 	if id == "" {
 		id = s.nextToolCallID()
 	}
+	title := toolActivityTitle(name, input)
 	sess.mu.Lock()
 	if sess.toolCallsByID == nil {
 		sess.toolCallsByID = make(map[string]string)
 	}
 	sess.toolCalls[name] = id
 	sess.toolCallsByID[id] = id
+	if title != name {
+		if sess.toolTitles == nil {
+			sess.toolTitles = make(map[string]string)
+		}
+		sess.toolTitles[id] = title
+	}
 	if toolUseID != "" && toolUseID != id {
 		sess.toolCallsByID[toolUseID] = id
 	}
@@ -962,7 +1008,7 @@ func (s *Server) emitToolStart(sess *acpSession, name string, input json.RawMess
 	s.emitUpdate(sess.id, SessionUpdate{
 		SessionUpdate: "tool_call",
 		ToolCallID:    id,
-		Title:         name,
+		Title:         title,
 		Kind:          toolKind(name),
 		Status:        ToolCallInProgress,
 		RawInput:      input,
@@ -985,6 +1031,11 @@ func (s *Server) emitToolDone(sess *acpSession, name, output string, isError boo
 	input := append(json.RawMessage(nil), sess.lastToolInput[name]...)
 	terminals := append([]ToolCallContent(nil), sess.toolTerminals[id]...)
 	delete(sess.toolTerminals, id)
+	title := sess.toolTitles[id]
+	delete(sess.toolTitles, id)
+	if title == "" {
+		title = name
+	}
 	delete(sess.toolCalls, name)
 	delete(sess.lastToolInput, name)
 	delete(sess.toolCallsByID, id)
@@ -1005,7 +1056,7 @@ func (s *Server) emitToolDone(sess *acpSession, name, output string, isError boo
 	s.emitUpdate(sess.id, SessionUpdate{
 		SessionUpdate: "tool_call_update",
 		ToolCallID:    id,
-		Title:         name,
+		Title:         title,
 		Kind:          toolKind(name),
 		Status:        status,
 		RawOutput:     raw,
@@ -1421,7 +1472,7 @@ func (sess *acpSession) close() {
 			close(stop)
 		}
 		if detach != nil {
-			detach()
+			defer detach()
 		}
 		sess.cancelPrompt()
 		if sess.application != nil {

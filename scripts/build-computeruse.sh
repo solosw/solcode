@@ -67,6 +67,9 @@ artifact="${DIST}/solcode_${VERSION}_${GOOS_TARGET}_${GOARCH_TARGET}_computeruse
 
 echo "Building solcode ${VERSION} (computer-use) for ${GOOS_TARGET}/${GOARCH_TARGET} ..."
 go build -trimpath -ldflags="$LDFLAGS" -o "${stage}/${out_name}" ./cmd/solcode
+bash scripts/build-tui.sh "$stage" "$GOOS_TARGET/$GOARCH_TARGET"
+tui_name="solcode-tui"
+[[ "$GOOS_TARGET" == "windows" ]] && tui_name="solcode-tui.exe"
 
 (
   cp -R "${ROOT}/internal/computeruse/bundle/notices" "${stage}/open-computer-use-notices"
@@ -74,25 +77,26 @@ go build -trimpath -ldflags="$LDFLAGS" -o "${stage}/${out_name}" ./cmd/solcode
   cd "$stage"
   if [[ "$PACK" == "zip" ]]; then
     if command -v zip >/dev/null 2>&1; then
-      zip -qr "${artifact}" "$out_name" open-computer-use-notices codegraph-notices
+      zip -qr "${artifact}" "$out_name" "$tui_name" open-computer-use-notices codegraph-notices martty-notices
     else
       # Pass paths via argv (a native python.exe cannot resolve MSYS paths that
       # are interpolated into the script text).
-      "$PYTHON" - "$(native_path "$artifact")" "$out_name" <<'PY'
+      "$PYTHON" - "$(native_path "$artifact")" "$out_name" "$tui_name" <<'PY'
 import sys
 from pathlib import Path
 import zipfile
 
-artifact, out_name = sys.argv[1], sys.argv[2]
+artifact, out_name, tui_name = sys.argv[1], sys.argv[2], sys.argv[3]
 with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as z:
     z.write(out_name, arcname=out_name)
-    for directory in ("open-computer-use-notices", "codegraph-notices"):
+    z.write(tui_name, arcname=tui_name)
+    for directory in ("open-computer-use-notices", "codegraph-notices", "martty-notices"):
         for notice in Path(directory).iterdir():
             z.write(notice, arcname=str(notice))
 PY
     fi
   else
-    tar -czf "${artifact}" "$out_name" open-computer-use-notices codegraph-notices
+    tar -czf "${artifact}" "$out_name" "$tui_name" open-computer-use-notices codegraph-notices martty-notices
   fi
 )
 rm -rf "$stage"

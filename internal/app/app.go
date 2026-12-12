@@ -32,6 +32,7 @@ import (
 	"github.com/solosw/solcode/internal/skill"
 	"github.com/solosw/solcode/internal/skill/builtin"
 	"github.com/solosw/solcode/internal/tool"
+	"github.com/solosw/solcode/internal/trigger"
 	"github.com/solosw/solcode/internal/workflow"
 )
 
@@ -47,6 +48,7 @@ type App struct {
 	subagentSettings atomic.Pointer[workerSettings]
 	Sessions         *session.Manager
 	memory           *memoryRuntime
+	sessionMemory    atomic.Pointer[sessionMemorySnapshot]
 	// organizer is the optional local GGUF memory organizer (Letta archival writer).
 	organizer        *organizerRuntime
 	SkillRegistry    *skill.Registry
@@ -234,11 +236,7 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 	runtime := hook.NewRuntime(cfg.Hooks)
 	permissions := permission.NewServiceWithConfig(cfg.Permissions)
 	permissions.SetMode(cfg.PermissionMode)
-	client := cpanthropic.NewClient(cpanthropic.Options{
-		APIKey:  cfg.APIKey,
-		BaseURL: cfg.BaseURL,
-		Format:  cfg.APIFormat,
-	})
+	client := modelClient(cfg)
 
 	recordFileChange := newFileChangeRecorder(graphStore)
 
@@ -324,7 +322,7 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 		options.onAgentProgress(tool.AgentProgressEvent{Kind: string(event.Kind), RunID: event.Status.RunID, AgentID: string(event.Status.ID), ParentAgentID: string(event.Status.ParentID), ParentToolUseID: event.ParentToolUseID, TaskID: event.TaskID, Description: event.Description, Output: output, IsError: event.Result.Error != ""})
 	})
 	subagent := tool.NewSubagentTool(coordinator)
-	registry.Register(tool.NewAskParentTool(coordinator), tool.NewReplyChildTool(coordinator))
+	registry.Register(tool.NewAskParentTool(coordinator), tool.NewReplyChildTool(coordinator), tool.NewEventTool())
 	registry.Register(subagent, tool.NewTaskToolWithSubagent(subagent), tool.NewBatchToolWithPTC(tool.BatchLimits{
 		MaxOperations:       cfg.Batch.MaxOperations,
 		MaxParallel:         cfg.Batch.MaxParallel,
@@ -599,8 +597,8 @@ func (a *App) SwitchModel(cfg config.Config) error {
 		}
 	}
 	client := a.Client
-	if cfg.APIKey != previousConfig.APIKey || cfg.BaseURL != previousConfig.BaseURL || cpanthropic.NormalizeFormat(cfg.APIFormat) != a.Client.Format() {
-		client = cpanthropic.NewClient(cpanthropic.Options{APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Format: cfg.APIFormat})
+	if cfg.Provider != previousConfig.Provider || cfg.APIKey != previousConfig.APIKey || cfg.BaseURL != previousConfig.BaseURL || cpanthropic.NormalizeFormat(cfg.APIFormat) != a.Client.Format() {
+		client = modelClient(cfg)
 	}
 	if cfg.Memory.Organizer != a.Config.Memory.Organizer {
 		a.reloadOrganizer(cfg)
@@ -662,6 +660,7 @@ func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) er
 	if a.memory != updatedMemory {
 		_ = a.memory.close()
 		a.memory = updatedMemory
+		a.sessionMemory.Store(nil)
 	}
 	a.Config = cfg
 	a.Permissions.SetBypassSubagents(cfg.Permissions.BypassSubagents)
@@ -672,7 +671,7 @@ func (a *App) ReloadFeatures(cfg config.Config, mcpFactory mcp.ClientFactory) er
 	a.lspManager = lspManager
 	a.ChangeGraph = graphStore
 	subagent := tool.NewSubagentTool(a.Coordinator)
-	registry.Register(tool.NewAskParentTool(a.Coordinator), tool.NewReplyChildTool(a.Coordinator))
+	registry.Register(tool.NewAskParentTool(a.Coordinator), tool.NewReplyChildTool(a.Coordinator), tool.NewEventTool())
 	registry.Register(subagent, tool.NewTaskToolWithSubagent(subagent), tool.NewBatchToolWithPTC(tool.BatchLimits{
 		MaxOperations:       cfg.Batch.MaxOperations,
 		MaxParallel:         cfg.Batch.MaxParallel,
@@ -840,24 +839,26 @@ func (a *App) RunPrompt(ctx context.Context, prompt, workDir string, maxTurns in
 	return a.runPrompt(ctx, "main", prompt, workDir, maxTurns)
 }
 
-func (a *App) runPrompt(ctx context.Context, sessionID, prompt, workDir string, maxTurns int) (agent.AgentResult, error) {
+func (a *App) runPrompt(ctx context.Context, sessionID, prompt, workDir string, maxTurns int) (out agent.AgentResult, runErr error) {
 	if a == nil {
 		return agent.AgentResult{}, fmt.Errorf("app is nil")
 	}
-	_ = a.EnsureMCPTools(ctx)
-	if prompt == "" {
+	if strings.TrimSpace(prompt) == "" {
 		return agent.AgentResult{}, fmt.Errorf("prompt is required")
 	}
+	_ = a.EnsureMCPTools(ctx)
 	if workDir == "" {
 		workDir = a.Config.WorkDir
 	}
-	ctx, prompt, err := PrepareSwarmPrompt(ctx, prompt, workDir)
+
+	ctx, prompt, err := prepareSessionEvent(ctx, sessionID, prompt, workDir)
 	if err != nil {
 		return agent.AgentResult{}, err
 	}
 	if maxTurns <= 0 {
 		maxTurns = a.Config.MaxTurns
 	}
+	defer a.finishSessionEvent(ctx, &out, &runErr)
 	cfg := agent.AgentConfig{
 		ID:              agent.AgentID("main"),
 		ParentSessionID: sessionID,
@@ -867,14 +868,24 @@ func (a *App) runPrompt(ctx context.Context, sessionID, prompt, workDir string, 
 		AllowedTools:    []string{},
 		MaxTurns:        maxTurns,
 	}
-	projectMemory, err := a.projectMemoryContext(ctx, workDir)
+	projectMemory, err := a.sessionStartMemory(ctx, sessionID, workDir)
 	if err != nil {
 		return agent.AgentResult{}, fmt.Errorf("project memory: %w", err)
 	}
 	current := session.NewSession(session.SessionID(sessionID), workDir, a.Config.Model)
+	ctx = a.withDoneMemory(ctx, current)
 	return a.runMainAgent(ctx, func() agent.AgentResult {
-		return a.Engine.RunWithHistory(ctx, engine.RunRequest{AgentConfig: cfg, SessionID: sessionID, ProjectMemory: projectMemory, RefreshMemory: a.memoryRefresh(current)}).AgentResult
+		return a.Engine.RunWithHistory(ctx, engine.RunRequest{HostTerminal: true, AgentConfig: cfg, SessionID: sessionID, ProjectMemory: projectMemory, RefreshMemory: a.memoryRefresh(current)}).AgentResult
 	}), nil
+}
+
+func (a *App) finishSessionEvent(ctx context.Context, result *agent.AgentResult, runErr *error) {
+	event, _ := trigger.Current(ctx)
+	failure := result.Error
+	if *runErr != nil {
+		failure = (*runErr).Error()
+	}
+	a.Hooks.Finish(ctx, hook.Event{AgentID: event.SessionID, SessionID: event.SessionID, WorkDir: event.WorkDir, MessageID: event.ID, Source: event.Source}, failure)
 }
 
 type sessionPromptObserverKey struct{}
@@ -885,29 +896,29 @@ func WithSessionPromptObserver(ctx context.Context, observe func(int, sdk.Messag
 	return context.WithValue(ctx, sessionPromptObserverKey{}, observe)
 }
 
-func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workDir string, maxTurns int) (agent.AgentResult, error) {
+func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workDir string, maxTurns int) (out agent.AgentResult, runErr error) {
 	if a == nil {
 		return agent.AgentResult{}, fmt.Errorf("app is nil")
 	}
-	_ = a.EnsureMCPTools(ctx)
-	if prompt == "" {
+	if strings.TrimSpace(prompt) == "" {
 		return agent.AgentResult{}, fmt.Errorf("prompt is required")
 	}
+	_ = a.EnsureMCPTools(ctx)
 	if workDir == "" {
 		workDir = a.Config.WorkDir
-	}
-	ctx, prompt, err := PrepareSwarmPrompt(ctx, prompt, workDir)
-	if err != nil {
-		return agent.AgentResult{}, err
-	}
-	if maxTurns <= 0 {
-		maxTurns = a.Config.MaxTurns
 	}
 	if sessionID == "" {
 		sessionID = a.Config.Session.DefaultSession
 	}
 	if sessionID == "" {
 		sessionID = "main"
+	}
+	ctx, prompt, err := prepareSessionEvent(ctx, sessionID, prompt, workDir)
+	if err != nil {
+		return agent.AgentResult{}, err
+	}
+	if maxTurns <= 0 {
+		maxTurns = a.Config.MaxTurns
 	}
 	ctx, unbindTriggers, err := a.bindSessionTriggers(ctx, sessionID, workDir)
 	if err != nil {
@@ -918,6 +929,7 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 		result, err := a.runPrompt(ctx, sessionID, prompt, workDir, maxTurns)
 		return result, err
 	}
+	defer a.finishSessionEvent(ctx, &out, &runErr)
 	current, _, err := a.Sessions.LoadOrCreateWithStatus(ctx, session.SessionID(sessionID), workDir, a.Config.Model)
 	if err != nil {
 		return agent.AgentResult{}, fmt.Errorf("load session: %w", err)
@@ -932,7 +944,7 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 		}
 	}
 	observe, _ := ctx.Value(sessionPromptObserverKey{}).(func(int, sdk.MessageParam) error)
-	projectMemory, err := a.projectMemoryContext(ctx, workDir)
+	projectMemory, err := a.sessionStartMemory(ctx, sessionID, workDir)
 	current.Metadata.MemoryBootstrapPending = false
 	if err != nil {
 		userMessage := sdk.NewUserMessage(sdk.NewTextBlock(prompt))
@@ -966,6 +978,7 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 		}
 		defer endCheckpointTurn()
 	}
+	ctx = a.withDoneMemory(ctx, current)
 	result := a.runMainAgentWithHistory(ctx, func() engine.RunResult {
 		promptIndex := len(current.Messages)
 		savedPromptIndex := agentMessagePromptIndex(ctx, current.Messages)
@@ -973,11 +986,12 @@ func (a *App) RunPromptWithSession(ctx context.Context, sessionID, prompt, workD
 			promptIndex = savedPromptIndex
 		}
 		return a.Engine.RunWithHistory(ctx, engine.RunRequest{
-			AgentConfig: cfg,
-			SessionID:   sessionID,
-			SkipPrompt:  savedPromptIndex >= 0,
-			Messages:    current.CopyMessages(),
-			Compression: current.Compression,
+			AgentConfig:  cfg,
+			SessionID:    sessionID,
+			SkipPrompt:   savedPromptIndex >= 0,
+			HostTerminal: true,
+			Messages:     current.CopyMessages(),
+			Compression:  current.Compression,
 			Checkpoint: func(cp agent.Checkpoint) error {
 				if observe != nil && cp.Stage == "prompt" && promptIndex < len(cp.Messages) {
 					index := len(session.StripEphemeralContextMessages(cp.Messages[:promptIndex]))
@@ -1332,6 +1346,7 @@ func (a *App) estimateSessionContextTokens(ctx context.Context, current *session
 	}
 	messages := session.StripEphemeralContextMessages(current.CopyMessages())
 	builder := engine.ContextBuilder{
+		ProjectMemory:        a.cachedSessionMemory(string(current.Metadata.ID), current.Metadata.WorkDir),
 		SystemPrompt:         a.Config.SystemPrompt,
 		SystemPromptOverride: a.Config.SystemPromptOverride,
 		SystemPromptAppend:   a.Config.SystemPromptAppend,
@@ -3256,7 +3271,6 @@ func registerBuiltins(registry *tool.Registry, lspManager *lsp.Manager, sandboxP
 		}
 		tools = append(tools, tool.NewImageGenerateTool(api), tool.NewImageEditTool(api))
 	}
-	// The legacy robotgo tool is intentionally never registered here.
 	if lspManager != nil {
 		tools = append(tools, tool.NewLSPTool(lspManager))
 	}

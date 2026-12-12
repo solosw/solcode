@@ -299,6 +299,32 @@ func (a *App) projectMemoryContext(ctx context.Context, workDir string) (string,
 	return strings.Join(lines, "\n"), nil
 }
 
+// Only an explicit synopsis or structured metadata may enter a model request.
+// A body prefix can expose an entire short record or raw turn JSON.
+func memoryIndexSummary(item gomemory.Memory) string {
+	var summary string
+	_ = json.Unmarshal(item.Attributes["summary"], &summary)
+	summary = strings.Join(strings.Fields(summary), " ")
+	if summary == "" || summary == strings.Join(strings.Fields(item.Content), " ") || memorymodel.LooksSensitive(summary) {
+		summary = string(item.Kind)
+		var turn int
+		if json.Unmarshal(item.Attributes["turn"], &turn) == nil && turn > 0 {
+			summary = fmt.Sprintf("Completed turn %d", turn)
+		}
+		var tags []string
+		if json.Unmarshal(item.Attributes["tags"], &tags) == nil && len(tags) > 0 {
+			text := strings.Join(strings.Fields(strings.Join(tags[:min(3, len(tags))], ", ")), " ")
+			if text != "" && !memorymodel.LooksSensitive(text) && text != strings.TrimSpace(item.Content) {
+				summary += " · " + text
+			}
+		}
+	}
+	if len([]rune(summary)) > 80 {
+		return truncateMemoryText(summary, 79) + "…"
+	}
+	return summary
+}
+
 func (a *App) retrieveGomemoryContext(ctx context.Context, query string, current *session.Session) ([]engine.ContextItem, error) {
 	if a == nil || a.memory == nil || !a.Config.Memory.Enabled || current == nil {
 		return nil, nil
@@ -311,12 +337,14 @@ func (a *App) retrieveGomemoryContext(ctx context.Context, query string, current
 	layers := []string{workingLayer, semanticLayer, proceduralLayer, episodicLayer}
 	limit := a.Config.Memory.RetrievalLimit
 	if limit <= 0 {
-		limit = 8
+		limit = 4
 	}
+	limit = min(limit, 4)
 	budget := a.memoryRetrievalTokenBudget()
 	if budget <= 0 {
-		budget = 2000
+		budget = 512
 	}
+	budget = min(budget, 512)
 	// Query every layer before spending either the result or context budget.
 	candidates := make([][]gomemory.Memory, len(layers))
 	used := make([][]bool, len(layers))
@@ -356,33 +384,14 @@ func (a *App) retrieveGomemoryContext(ctx context.Context, query string, current
 			if used[layer][i] {
 				continue
 			}
-			content := item.Content
-			var summary string
-			if json.Unmarshal(item.Attributes["summary"], &summary) == nil && strings.TrimSpace(summary) != "" {
-				content = summary
-			}
-			content = strings.Join(strings.Fields(content), " ")
-			var graphPath string
-			_ = json.Unmarshal(item.Attributes["graph_path"], &graphPath)
-			if graphPath != "" {
-				pathText := "Graph path: " + graphPath
-				if len([]rune(pathText)) <= 160 {
-					if content != "" && len([]rune(content))+len([]rune(pathText))+2 <= 160 {
-						content = pathText + " | " + content
-					} else {
-						content = pathText
-					}
-				}
-			}
-			if len([]rune(content)) > 160 {
-				content = truncateMemoryText(content, 159) + "…"
-			}
+			content := memoryIndexSummary(item)
 			// Include the complete identifier and display framing in the budget.
-			cost := len([]rune(content)) + len([]rune(item.Ref.ID)) + len([]rune(layers[layer])) + 10
+			index := engine.ContextItem{Title: layers[layer], Content: content, Source: item.Ref.ID, Importance: 0.7}
+			cost := max(engine.MemoryContextTokens([]engine.ContextItem{index})+1, len([]rune(content))+len([]rune(item.Ref.ID))+len([]rune(layers[layer]))+10)
 			if content == "" || cost > allowance {
 				continue
 			}
-			out = append(out, engine.ContextItem{Title: layers[layer], Content: content, Source: item.Ref.ID, Importance: 0.7})
+			out = append(out, index)
 			budget -= cost
 			used[layer][i] = true
 			represented[layer] = true

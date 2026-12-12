@@ -7,6 +7,17 @@ import (
 	"github.com/solosw/solcode/internal/permission"
 )
 
+func TestEventSystemPrompt(t *testing.T) {
+	for _, b := range []ContextBuilder{{}, {SystemPromptAppend: "Extra"}, {SystemPromptOverride: "Custom", DisableToolSearch: true}} {
+		got := b.systemPrompt("/workspace")
+		for _, want := range []string{"next step depends on unfinished work", "without waiting for the user to ask", "@until 30s", "@once 5m", "path as check", "without polling", "Leave hooks to the user"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing Event guidance %q", want)
+			}
+		}
+	}
+}
+
 func TestClientSystemPromptChangesOnlyCoreInstructions(t *testing.T) {
 	for _, mode := range []string{"append", "override"} {
 		t.Run(mode, func(t *testing.T) {

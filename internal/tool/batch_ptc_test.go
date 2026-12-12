@@ -73,7 +73,7 @@ func TestBatchPTCProgramFlow(t *testing.T) {
 			return Result("found file.go"), nil
 		},
 	}
-	input, _ := json.Marshal(map[string]string{"code": `const a = await tools.Grep({pattern:"find"}); if(a.ok) console.log(a.content.toUpperCase());`})
+	input, _ := json.Marshal(map[string]string{"description": "查找文件", "code": `const a = await tools.Grep({pattern:"find"}); if(a.ok) console.log(a.content.toUpperCase());`})
 	result, err := ptc.Invoke(context.Background(), uctx, input)
 	if err != nil || result == nil || result.IsError {
 		t.Fatalf("PTC failed: %v / %+v", err, result)

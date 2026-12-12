@@ -33,10 +33,14 @@ func (c *Coordinator) Close() {
 	}
 	c.mu.Lock()
 	c.closed = true
-	var running []*runningAgent
+	type run struct {
+		cancel func()
+		done   <-chan struct{}
+	}
+	var running []run
 	for _, a := range c.agents {
 		if active(a) {
-			running = append(running, a)
+			running = append(running, run{a.cancel, a.done})
 		}
 	}
 	c.mu.Unlock()

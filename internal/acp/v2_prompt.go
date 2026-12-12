@@ -68,6 +68,11 @@ func (s *Server) prepareV2Prompt(ctx context.Context, msg jsonrpcMessage) (func(
 		if err := json.Unmarshal(raw, &blocks[i]); err != nil {
 			return nil, s.conn.ReplyError(msg.ID, JSONRPCInvalidParams, err.Error())
 		}
+		// Store the same local reference we send to the engine, never the inline media payload.
+		if text, ok := promptMedia(blocks[i], sess.workDir); ok {
+			blocks[i] = ContentBlock{Type: "text", Text: text}
+			params.Prompt[i], _ = json.Marshal(blocks[i])
+		}
 	}
 	prompt, inline, err := sess.v2PromptText(blocks)
 	if err != nil {
@@ -86,12 +91,20 @@ func (s *Server) prepareV2Prompt(ctx context.Context, msg jsonrpcMessage) (func(
 	if err := sess.applyPendingConfig(); err != nil {
 		return nil, s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
 	}
+	// Reserve the serial slot before reading the transcript or assigning an ID.
+	// An automatic event can have won the slot during prompt preparation.
+	runCtx, cancel := conversationContext(ctx, s.timeout)
+	if !sess.beginPrompt(runCtx, cancel) {
+		cancel()
+		return nil, s.v2Busy(msg)
+	}
 	record := v2PromptRecord{
 		MessageID: fmt.Sprintf("user-%d", len(sess.v2Prompts)+1), Key: key, Content: params.Prompt,
 	}
 	if sess.application.Sessions != nil {
 		current, err := sess.application.Sessions.Load(ctx, session.SessionID(sess.persistID()))
 		if err != nil && !session.IsNotFound(err) {
+			sess.endPrompt()
 			return nil, s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
 		}
 		if current != nil {
@@ -100,11 +113,6 @@ func (s *Server) prepareV2Prompt(ctx context.Context, msg jsonrpcMessage) (func(
 	}
 	if !builtin && s.runPrompt != nil {
 		record.Fingerprint = v2Fingerprint(attach.UserMessage(attach.Expand(prompt, sess.workDir)))
-	}
-	runCtx, cancel := conversationContext(ctx, s.timeout)
-	if !sess.beginPrompt(runCtx, cancel) {
-		cancel()
-		return nil, s.v2Busy(msg)
 	}
 	// Acceptance is durable before acknowledgement, including local commands
 	// and prompts cancelled before the engine can save its first checkpoint.
@@ -125,6 +133,7 @@ func (s *Server) prepareV2Prompt(ctx context.Context, msg jsonrpcMessage) (func(
 		sess.endPrompt()
 		return nil, err
 	}
+	msg.Params = nil // Release inline attachment data before starting the turn.
 	return func() error {
 		s.emitV2UserPrompt(sess.id, record, true)
 		s.emitV2State(sess.id, "running", "", nil)

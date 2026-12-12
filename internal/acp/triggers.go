@@ -11,8 +11,6 @@ import (
 	"github.com/solosw/solcode/internal/trigger"
 )
 
-type sessionTriggerKey struct{}
-
 // ensureSessionTriggers is called by the serialized prompt path after slash
 // commands. Switching disk sessions detaches the old mailbox attachment first.
 func (s *Server) ensureSessionTriggers(sess *acpSession) error {
@@ -25,8 +23,14 @@ func (s *Server) ensureSessionTriggers(sess *acpSession) error {
 		sess.mu.Unlock()
 		return fmt.Errorf("session is closing")
 	}
+	cfg := sess.cfg
+	target := trigger.Target{SessionID: id, WorkDir: sess.workDir, SessionDir: cfg.Session.Dir, Provider: cfg.Provider, Model: cfg.Model, Mode: string(cfg.PermissionMode)}
 	if sess.triggerID == id {
+		scheduler := sess.backendScheduler
 		sess.mu.Unlock()
+		if scheduler != nil {
+			return scheduler.UpdateTarget(target)
+		}
 		return nil
 	}
 	detach := sess.triggerDetach
@@ -41,21 +45,34 @@ func (s *Server) ensureSessionTriggers(sess *acpSession) error {
 	if detach != nil {
 		detach()
 	}
-	detach, err := sess.application.AttachSessionTriggers(id, sess.workDir, func() {
+	notify := func() {
 		select {
 		case wake <- struct{}{}:
 		default:
 		}
-	})
+	}
+	var scheduler *trigger.Scheduler
+	release := func() {}
+	if s.events != nil && cfg.Session.Enabled && cfg.Session.Persist && sess.application.Sessions != nil {
+		var err error
+		scheduler, release, err = s.events.attach(target, notify)
+		if err != nil {
+			return err
+		}
+	}
+	unbind, err := sess.application.AttachScheduler(id, sess.workDir, notify, scheduler)
 	if err != nil {
+		release()
 		return err
 	}
+	detach = func() { unbind(); release() }
 	sess.mu.Lock()
 	if sess.closing {
 		sess.mu.Unlock()
 		detach()
 		return fmt.Errorf("session is closing")
 	}
+	sess.backendScheduler = scheduler
 	sess.triggerID = id
 	sess.triggerDetach = detach
 	sess.mu.Unlock()
@@ -70,6 +87,7 @@ func (sess *acpSession) detachTriggerScope() {
 	sess.mu.Lock()
 	detach := sess.triggerDetach
 	sess.triggerDetach = nil
+	sess.backendScheduler = nil
 	sess.triggerID = ""
 	sess.mu.Unlock()
 	if detach != nil {
@@ -117,7 +135,10 @@ func (s *Server) sessionTriggerLoop(sess *acpSession) {
 				raw, _ := json.Marshal(ContentBlock{Type: "text", Text: event.Prompt})
 				sess.mu.Lock()
 				recordIndex := len(sess.v2Prompts)
-				record := v2PromptRecord{MessageID: "agent-message-" + event.ID, Content: []json.RawMessage{raw}}
+				record := v2PromptRecord{MessageID: event.Source + "-event-" + event.ID, Content: []json.RawMessage{raw}}
+				if event.Source == "agent" {
+					record.MessageID = "agent-message-" + event.ID
+				}
 				for i, accepted := range sess.v2Prompts {
 					if accepted.MessageID == record.MessageID {
 						recordIndex, record = i, accepted
@@ -141,17 +162,12 @@ func (s *Server) sessionTriggerLoop(sess *acpSession) {
 				s.emitV2State(sess.id, "running", "", nil)
 			} else {
 				s.emitText(sess, "user_message_chunk", event.Prompt)
-				s.emitUpdate(sess.id, SessionUpdate{SessionUpdate: "status_update", Message: "Reading queued agent messages"})
+				s.emitUpdate(sess.id, SessionUpdate{SessionUpdate: "status_update", Message: "Processing " + event.Source + " event"})
 			}
-			ctx = context.WithValue(ctx, sessionTriggerKey{}, event)
+			ctx = trigger.WithEvent(ctx, event)
 			if err := s.runSessionPrompt(ctx, jsonrpcMessage{}, sess, event.Prompt, true); err != nil {
 				log.Printf("trigger session: %v", err)
 			}
 		}
 	}
-}
-
-func triggerEvent(ctx context.Context) (trigger.Event, bool) {
-	event, ok := ctx.Value(sessionTriggerKey{}).(trigger.Event)
-	return event, ok
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/solosw/solcode/internal/contextcompression"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -277,8 +278,8 @@ func (m *Manager) LoadOrCreateWithStatus(ctx context.Context, id SessionID, work
 	id = nonEmptyID(id, m.DefaultID())
 	s, err := m.store.Load(ctx, id)
 	if err == nil {
-		if workDir != "" {
-			s.Metadata.WorkDir = workDir
+		if workDir != "" && !SameWorkDir(s.Metadata.WorkDir, workDir) {
+			return nil, false, fmt.Errorf("session %q does not belong to the requested project", id)
 		}
 		if model != "" {
 			s.Metadata.Model = model
@@ -289,6 +290,22 @@ func (m *Manager) LoadOrCreateWithStatus(ctx context.Context, id SessionID, work
 		return nil, false, err
 	}
 	return NewSession(id, workDir, model), true, nil
+}
+
+// SameWorkDir compares known absolute project directories, including symlink aliases.
+// Missing or relative directories cannot establish project ownership.
+func SameWorkDir(left, right string) bool {
+	if !filepath.IsAbs(left) || !filepath.IsAbs(right) {
+		return false
+	}
+	left, right = filepath.Clean(left), filepath.Clean(right)
+	if resolved, err := filepath.EvalSymlinks(left); err == nil {
+		left = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(right); err == nil {
+		right = resolved
+	}
+	return left == right
 }
 
 func (m *Manager) Save(ctx context.Context, s *Session) error {

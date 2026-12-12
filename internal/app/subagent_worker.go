@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/solosw/solcode/internal/agent"
-	cpanthropic "github.com/solosw/solcode/internal/anthropic"
+
 	"github.com/solosw/solcode/internal/config"
 	"github.com/solosw/solcode/internal/engine"
 	"github.com/solosw/solcode/internal/hook"
@@ -78,7 +78,7 @@ func workerEngineConfig(init scion.WorkerInit, peer *scion.WorkerPeer, cancelMod
 	cfg := init.Config
 	cfg.SystemPromptOverride, cfg.SystemPromptAppend = init.SystemPromptOverride, init.SystemPromptAppend
 	httpproxy.Apply(cfg.Proxy)
-	client := cpanthropic.NewClient(cpanthropic.Options{APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Format: cfg.APIFormat})
+	client := modelClient(cfg)
 	registry := tool.NewRegistry()
 	local := make(map[string]tool.Tool)
 	var memory tool.MemoryReader

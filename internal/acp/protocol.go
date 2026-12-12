@@ -132,6 +132,7 @@ type AgentCapabilities struct {
 type PromptCapabilities struct {
 	Image           bool `json:"image"`
 	Audio           bool `json:"audio,omitempty"`
+	Video           bool `json:"video,omitempty"`
 	EmbeddedContext bool `json:"embeddedContext"`
 }
 

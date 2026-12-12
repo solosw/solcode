@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf16"
+
+	"github.com/solosw/solcode/internal/media"
 )
 
 // ViewParams is the input schema for the view tool.
@@ -40,6 +42,22 @@ type viewTool struct {
 	BaseTool
 }
 
+// Keep attachment tokens on their own lines outside JSON and script output.
+func separateViewMedia(block *ContentBlock) string {
+	if block == nil || block.IsError || block.Type != "text" || !strings.Contains(block.Text, "[solcode-media:v1:") {
+		return ""
+	}
+	caption, token, ok := strings.Cut(block.Text, "\n")
+	if !ok || (!strings.HasPrefix(caption, "audio attachment: ") && !strings.HasPrefix(caption, "video attachment: ")) {
+		return ""
+	}
+	if _, valid := media.Parse(token); !valid {
+		return ""
+	}
+	block.Text = caption
+	return token
+}
+
 // NewViewTool creates a new file viewing tool.
 func NewViewTool() Tool {
 	return &viewTool{}
@@ -58,7 +76,8 @@ Use this tool to examine source code, configuration files, logs, screenshots, or
 - Lines longer than 2000 characters are truncated.
 - UTF-8 and UTF-16 text are supported; other binary files are not shown.
 - Images up to 5MB are optimized (max edge 1280px) and returned as jpeg/png/gif/webp.
-- Text offset/limit do not apply to images.`
+- Audio and video files up to 32 MiB are attached for compatible models. Use WAV or MP3 for Chat audio.
+- Text offset/limit do not apply to images, audio or video.`
 }
 
 func (v *viewTool) InputSchema() map[string]any {
@@ -100,6 +119,13 @@ func (v *viewTool) Invoke(ctx context.Context, uctx *UseContext, input json.RawM
 	}
 	if params.Limit <= 0 {
 		params.Limit = DefaultReadLimit
+	}
+	if kind := media.Kind(filePath); kind != "" {
+		token, err := media.New(filePath)
+		if err != nil {
+			return ErrorResult(err.Error()), nil
+		}
+		return Result(fmt.Sprintf("%s attachment: %s\n%s", kind, filepath.Base(filePath), token)), nil
 	}
 	if IsImagePath(filePath) {
 		return viewImage(filePath)

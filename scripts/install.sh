@@ -264,6 +264,17 @@ if [[ "$OS" != "windows" ]]; then
   DEST="${INSTALL_DIR}/${BINARY_NAME}"
 fi
 
+TUI_NAME="solcode-tui"
+[[ "$OS" == "windows" ]] && TUI_NAME="solcode-tui.exe"
+TUI_SRC="$(dirname "$SRC")/$TUI_NAME"
+if [[ -f "$TUI_SRC" ]]; then
+  mv -f "$TUI_SRC" "$INSTALL_DIR/$TUI_NAME"
+  chmod +x "$INSTALL_DIR/$TUI_NAME"
+fi
+if [[ -d "$(dirname "$SRC")/martty-notices" ]]; then
+  mkdir -p "$INSTALL_DIR/martty-notices"
+  cp -R "$(dirname "$SRC")/martty-notices/." "$INSTALL_DIR/martty-notices/"
+fi
 mv -f "$SRC" "$DEST"
 chmod +x "$DEST"
 

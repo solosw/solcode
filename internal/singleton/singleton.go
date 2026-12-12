@@ -88,6 +88,11 @@ func dialOnce(ctx context.Context, path string) (net.Conn, error) {
 // Serve starts auxiliary services only after acquiring the backend ownership lock.
 // Each service returns cleanup that runs before the socket and lock are released.
 func Serve(ctx context.Context, path string, idle time.Duration, handler func(context.Context, net.Conn), services ...func(context.Context) (func(), error)) error {
+	return ServeWithActivity(ctx, path, idle, nil, handler, services...)
+}
+
+// ServeWithActivity keeps the socket alive while detached jobs still need the backend.
+func ServeWithActivity(ctx context.Context, path string, idle time.Duration, busy func() bool, handler func(context.Context, net.Conn), services ...func(context.Context) (func(), error)) error {
 	if runtime.GOOS == "windows" {
 		return errors.New("singleton backend Unix sockets are not supported on Windows")
 	}
@@ -155,6 +160,8 @@ func Serve(ctx context.Context, path string, idle time.Duration, handler func(co
 		}
 		defer cleanup()
 	}
+	var connections sync.WaitGroup
+	defer func() { stopServer(); connections.Wait() }()
 	for {
 		if idle > 0 {
 			_ = unixListener.SetDeadline(time.Now().Add(200 * time.Millisecond))
@@ -165,7 +172,7 @@ func Serve(ctx context.Context, path string, idle time.Duration, handler func(co
 				mu.Lock()
 				expired := active == 0 && time.Since(lastActivity) >= idle
 				mu.Unlock()
-				if expired {
+				if expired && (busy == nil || !busy()) {
 					stopServer()
 					return nil
 				}
@@ -178,7 +185,7 @@ func Serve(ctx context.Context, path string, idle time.Duration, handler func(co
 				return acceptErr
 			}
 		}
-		go serveConn(serverCtx, conn, handler, stopServer, &mu, &active, &lastActivity)
+		connections.Go(func() { serveConn(serverCtx, conn, handler, stopServer, &mu, &active, &lastActivity) })
 	}
 }
 

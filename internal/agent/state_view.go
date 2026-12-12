@@ -6,10 +6,14 @@ import (
 )
 
 // listLocked preserves the legacy no-error API; model-facing listing uses
-// Records so storage errors are reported rather than hidden.
+// ReplayRecords so storage errors are reported rather than hidden.
 func (c *Coordinator) listLocked() []AgentStatus {
 	if c.store != nil {
-		if records, err := c.store.List(context.Background()); err == nil {
+		list := c.store.List
+		if store, ok := c.store.(replayStore); ok {
+			list = store.ListReplayRecords
+		}
+		if records, err := list(context.Background()); err == nil {
 			statuses := make([]AgentStatus, 0, len(records))
 			for _, r := range records {
 				_ = c.refreshState(context.Background(), r)

@@ -18,6 +18,10 @@ import (
 func promptToText(blocks []ContentBlock, workDir string) string {
 	var parts []string
 	for _, block := range blocks {
+		if text, ok := promptMedia(block, workDir); ok {
+			parts = append(parts, text)
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(block.Type)) {
 		case "", "text":
 			if text := strings.TrimSpace(block.Text); text != "" {
@@ -195,7 +199,7 @@ func sessionHistoryUpdates(s *session.Session) []SessionUpdate {
 				updates = append(updates, SessionUpdate{
 					SessionUpdate: "tool_call",
 					ToolCallID:    block.OfToolUse.ID,
-					Title:         block.OfToolUse.Name,
+					Title:         toolActivityTitle(block.OfToolUse.Name, input),
 					Kind:          toolKind(block.OfToolUse.Name),
 					Status:        ToolCallCompleted,
 					RawInput:      input,
@@ -240,6 +244,44 @@ func toolResultIsError(result *sdk.ToolResultBlockParam) bool {
 		return false
 	}
 	return result.IsError.Or(false)
+}
+
+func toolActivityTitle(name string, input json.RawMessage) string {
+	if name != tool.BashToolName && name != tool.BatchToolName {
+		return name
+	}
+	var params struct {
+		Description string `json:"description"`
+		Operations  []struct {
+			Tool  string
+			Input struct{ Description string }
+		} `json:"operations"`
+	}
+	if json.Unmarshal(input, &params) != nil {
+		return name
+	}
+	text := params.Description
+	if name == tool.BatchToolName && len(params.Operations) > 0 {
+		var titles []string
+		for _, op := range params.Operations {
+			if op.Tool != tool.BashToolName || strings.TrimSpace(op.Input.Description) == "" {
+				continue
+			}
+			titles = append(titles, op.Input.Description)
+		}
+		text = strings.Join(titles, " · ")
+		if len(titles) > 0 && len(titles) < len(params.Operations) {
+			text = name + " · " + text
+		}
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" {
+		return name
+	}
+	if chars := []rune(text); len(chars) > 100 {
+		return string(chars[:99]) + "…"
+	}
+	return text
 }
 
 func toolKind(name string) string {

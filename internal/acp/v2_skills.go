@@ -69,7 +69,7 @@ func (sess *acpSession) v2PromptText(blocks []ContentBlock) (string, bool, error
 	inline := false
 	for i, block := range blocks {
 		switch block.Type {
-		case "text", "image", "resource", "resource_link":
+		case "text", "image", "audio", "video", "resource", "resource_link":
 		case "skill":
 			inline = true
 			if active == nil {

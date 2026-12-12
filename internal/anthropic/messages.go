@@ -22,8 +22,8 @@ type MessageRequest struct {
 	Stream          bool
 	OnTextDelta     func(string)
 	OnThinkingDelta func(string)
-	// OnToolInputDelta reports streamed tool arguments without displaying them as chat.
-	OnToolInputDelta func(string)
+	// OnToolInputDelta reports argument fragments keyed by the final tool_use ID.
+	OnToolInputDelta func(id, name, delta string)
 }
 
 // MarshalJSON writes the native Messages API request without using the SDK client.

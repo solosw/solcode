@@ -410,6 +410,9 @@ func (c *Coordinator) execute(ctx context.Context, a *runningAgent, cfg AgentCon
 		result.NoRetry = true
 	}
 	a.result = result
+	// Wait keeps this entry for completed runs. The cancel function retains
+	// the whole parent context even after it has been invoked.
+	a.cancel = nil
 	handler := c.eventHandler
 	event := Event{Detached: cfg.Detached, Kind: EventCompleted, Status: a.status, Result: result, Description: cfg.Description, ParentToolUseID: cfg.ParentToolUseID, TaskID: cfg.TaskID}
 	if a.status.State == AgentFailed {

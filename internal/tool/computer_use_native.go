@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+const ComputerUseToolName = "ComputerUse"
+
 // NativeComputerUseBackend keeps the tool independent of the MCP transport.
 type NativeComputerUseBackend interface {
 	ListTools(context.Context) ([]MCPToolInfo, error)

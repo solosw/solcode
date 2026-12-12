@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/solosw/solcode/internal/media"
 	"github.com/solosw/solcode/internal/tokenest"
 )
 
@@ -160,6 +161,16 @@ func Expand(prompt, workDir string) Expanded {
 			continue
 		}
 
+		if kind := media.Kind(abs); kind != "" {
+			marker, err := mediaMarker(abs, workDir, kind)
+			if err != nil {
+				textParts = append(textParts, fmt.Sprintf("\n\n[failed to attach %s %q: %v]", kind, ref.Path, err))
+				continue
+			}
+			textParts = append(textParts, fmt.Sprintf("\n\n[attached %s: %q, %s]\n%s", kind, ref.Path, formatBytes(int(info.Size())), marker))
+			continue
+		}
+
 		content, err := loadTextFile(abs)
 		if err != nil {
 			textParts = append(textParts, fmt.Sprintf("\n\n[failed to attach file %s: %v]", ref.Path, err))
@@ -304,6 +315,36 @@ func resolvePath(path, workDir string) string {
 		return path
 	}
 	return filepath.Join(workDir, path)
+}
+
+func mediaMarker(path, workDir, kind string) (string, error) {
+	if workDir == "" {
+		workDir = "."
+	}
+	root, err := filepath.Abs(workDir)
+	if err != nil {
+		return "", err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("media path outside the working directory")
+	}
+	if media.Kind(path) != kind {
+		return "", fmt.Errorf("media type mismatch")
+	}
+	return media.New(path)
 }
 
 func isImagePath(path string) bool {

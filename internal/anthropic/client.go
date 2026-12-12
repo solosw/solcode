@@ -43,11 +43,13 @@ type Options struct {
 // Client is a thin wrapper around the official Anthropic Go SDK, with an optional
 // OpenAI Chat Completions and Responses transports for compatible gateways.
 type Client struct {
-	sdk     sdk.Client
-	format  string
-	apiKey  string
-	baseURL string
-	http    *http.Client
+	sdk         sdk.Client
+	format      string
+	apiKey      string
+	baseURL     string
+	http        *http.Client
+	videos      videoCache
+	mediaInputs map[string]map[string]bool
 }
 
 func NewClient(opts Options) *Client {
@@ -97,7 +99,7 @@ func (c *Client) SDK() *sdk.Client {
 
 // Create sends one request using the selected wire protocol and maps the response
 // into an Anthropic sdk.Message. When Stream is true, deltas are delivered via
-// OnTextDelta / OnThinkingDelta callbacks.
+// OnTextDelta, OnThinkingDelta and OnToolInputDelta callbacks.
 func (c *Client) Create(ctx context.Context, req MessageRequest) (*sdk.Message, error) {
 	if c == nil {
 		return nil, fmt.Errorf("anthropic client is nil")
@@ -116,6 +118,7 @@ func (c *Client) createAnthropic(ctx context.Context, req MessageRequest) (*sdk.
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
+	body = redactMediaTokens(body)
 	endpoint := strings.TrimRight(c.baseURL, "/")
 	if endpoint == "" {
 		endpoint = "https://api.anthropic.com"
@@ -295,10 +298,15 @@ func decodeAnthropicStream(body io.Reader, req MessageRequest) (*sdk.Message, er
 				}
 			case "input_json_delta":
 				partial, _ := event.Delta["partial_json"].(string)
+				if partial == "" {
+					break
+				}
 				previous, _ := block["input"].(string)
 				block["input"] = previous + partial
-				if req.OnToolInputDelta != nil {
-					req.OnToolInputDelta(partial)
+				if req.OnToolInputDelta != nil && block["type"] == "tool_use" {
+					id, _ := block["id"].(string)
+					name, _ := block["name"].(string)
+					req.OnToolInputDelta(id, name, partial)
 				}
 			case "signature_delta":
 				block["signature"] = event.Delta["signature"]

@@ -104,7 +104,7 @@ Local build: ./scripts/build-computeruse.sh dev windows amd64 zip
 
     $src = Get-ChildItem -Path $tmp -Recurse -File -Filter $BinaryName | Select-Object -First 1
     if (-not $src) {
-        $src = Get-ChildItem -Path $tmp -Recurse -File -Filter "solcode*" | Where-Object { $_.Extension -eq ".exe" } | Select-Object -First 1
+        $src = Get-ChildItem -Path $tmp -Recurse -File -Filter "solcode*" | Where-Object { $_.Extension -eq ".exe" -and $_.BaseName -ne "solcode-tui" } | Select-Object -First 1
     }
     if (-not $src) {
         throw "Binary not found inside archive"
@@ -112,6 +112,14 @@ Local build: ./scripts/build-computeruse.sh dev windows amd64 zip
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $dest = Join-Path $InstallDir $BinaryName
+    $tui = Join-Path $src.DirectoryName "solcode-tui.exe"
+    if (Test-Path $tui) {
+        Copy-Item -Path $tui -Destination (Join-Path $InstallDir "solcode-tui.exe") -Force
+    }
+    $tuiNotices = Join-Path $src.DirectoryName "martty-notices"
+    if (Test-Path $tuiNotices) {
+        Copy-Item -Path $tuiNotices -Destination $InstallDir -Recurse -Force
+    }
     Copy-Item -Path $src.FullName -Destination $dest -Force
 
     Write-Host ""

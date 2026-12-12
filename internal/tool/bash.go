@@ -43,8 +43,9 @@ func DefaultShell() ShellRunner {
 
 // BashParams is the input schema for the bash tool.
 type BashParams struct {
-	Command string `json:"command"`
-	Timeout int    `json:"timeout,omitempty"`
+	Description string `json:"description,omitempty"`
+	Command     string `json:"command"`
+	Timeout     int    `json:"timeout,omitempty"`
 	// RunInBackground asks the main-agent scheduler to yield immediately.
 	// Standalone/nested execution remains synchronous with the same deadline.
 	RunInBackground bool `json:"run_in_background,omitempty"`
@@ -113,7 +114,7 @@ func (b *bashTool) IsConcurrencySafe(_ json.RawMessage) bool { return false }
 
 func (b *bashTool) Description() string {
 	bannedStr := strings.Join(bannedCommands, ", ")
-	return fmt.Sprintf(`Executes a given bash command with optional timeout.
+	return fmt.Sprintf(`Executes a given bash command with optional timeout. Include a short description of the action in the user’s language for the activity title.
 Security: some commands are banned: %s.
 Output is truncated at %d characters.
 - Use ';' or '&&' to chain commands, do NOT use newlines.
@@ -133,6 +134,7 @@ func (b *bashTool) InputSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
+			"description": map[string]any{"type": "string", "description": "Briefly describe the action in the user’s language. Omit command text and secrets."},
 			"run_in_background": map[string]any{
 				"type":        "boolean",
 				"description": "Yield immediately and receive a completion notification later (main agent, when background scheduling is enabled). The command timeout still applies.",

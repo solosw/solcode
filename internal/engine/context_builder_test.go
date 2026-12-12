@@ -10,7 +10,7 @@ import (
 )
 
 func TestContextBlockOmitsRecentSessionStateHeader(t *testing.T) {
-	block := (ContextBuilder{}).contextBlock("Recent session state:\n- Continue custom provider setup", nil, "")
+	block := (ContextBuilder{}).contextBlock("Recent session state:\n- Continue custom provider setup", "")
 	if strings.Contains(block, "Recent session state:") {
 		t.Fatalf("context block must omit the session summary heading: %q", block)
 	}
@@ -20,14 +20,14 @@ func TestContextBlockOmitsRecentSessionStateHeader(t *testing.T) {
 }
 
 func TestContextBlockOmitsEmptySessionSummary(t *testing.T) {
-	block := (ContextBuilder{}).contextBlock("Recent session state:", nil, "")
+	block := (ContextBuilder{}).contextBlock("Recent session state:", "")
 	if block != "" {
 		t.Fatalf("context block = %q, want no empty session-summary block", block)
 	}
 }
 
 func TestContextBlockOmitsNestedEmptySessionSummaryHeaders(t *testing.T) {
-	block := (ContextBuilder{}).contextBlock("Session summary:\nRecent session state:", nil, "")
+	block := (ContextBuilder{}).contextBlock("Session summary:\nRecent session state:", "")
 	if block != "" {
 		t.Fatalf("context block = %q, want no nested empty session-summary block", block)
 	}
@@ -39,7 +39,7 @@ func TestContextBlockOmitsViewPaginationSummaryNoise(t *testing.T) {
 		"(File has 1038 more lines. Use 'offset' parameter to read beyond line 260)",
 		"(File has 571 more lines. Use 'offset' parameter to read beyond line 425)",
 	}, "\n")
-	if block := (ContextBuilder{}).contextBlock(summary, nil, ""); block != "" {
+	if block := (ContextBuilder{}).contextBlock(summary, ""); block != "" {
 		t.Fatalf("context block = %q, want pagination-only summary omitted", block)
 	}
 }
@@ -52,7 +52,7 @@ func TestContextBlockOmitsPlaceholderSessionSummary(t *testing.T) {
 		"go test ./internal/app ./internal/engine ./internal/session ./cmd/solcode",
 		"go build -o solcode.exe ./cmd/solcode",
 	}, "\n")
-	if block := (ContextBuilder{}).contextBlock(summary, nil, ""); block != "" {
+	if block := (ContextBuilder{}).contextBlock(summary, ""); block != "" {
 		t.Fatalf("context block = %q, want placeholder summary omitted", block)
 	}
 }
@@ -96,8 +96,8 @@ func TestSystemPromptIncludesProjectRules(t *testing.T) {
 	}
 	rulesAt := strings.Index(got, "Prefer table-driven tests.")
 	wdAt := strings.Index(got, "Working directory: /tmp/demo")
-	if rulesAt < 0 || wdAt < 0 || rulesAt > wdAt {
-		t.Fatalf("project rules should appear before working directory:\n%s", got)
+	if rulesAt < 0 || wdAt < 0 || rulesAt < wdAt {
+		t.Fatalf("project rules should appear after working directory:\n%s", got)
 	}
 }
 
@@ -137,11 +137,11 @@ func TestSystemPromptStableAcrossPlanMode(t *testing.T) {
 		t.Fatalf("compact plan rules must appear exactly once, got %d: %q", strings.Count(sysOn, "PLAN MODE"), sysOn)
 	}
 
-	block := on.contextBlock("", nil, "")
+	block := on.contextBlock("", "")
 	if !strings.Contains(block, "(ACTIVE)") {
 		t.Fatalf("plan mode detail must live in dynamic context block, got %q", block)
 	}
-	blockOff := off.contextBlock("", nil, "")
+	blockOff := off.contextBlock("", "")
 	if blockOff != "" {
 		t.Fatalf("plan mode detail must be absent when ModeInstructions empty: %q", blockOff)
 	}

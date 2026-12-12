@@ -3,13 +3,65 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"strings"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
 	"github.com/solosw/solcode/internal/engine"
+	"github.com/solosw/solcode/internal/hook"
 	contextmessage "github.com/solosw/solcode/internal/message"
 	"github.com/solosw/solcode/internal/session"
 )
+
+// A connected App owns one active session. Switching projects or disk sessions
+// replaces the snapshot instead of retaining an unbounded history of prompts.
+type sessionMemorySnapshot struct{ id, dir, text string }
+
+// SessionStart prepares the stable system suffix. Non-ACP entry points also
+// initialize it lazily before the first request.
+func (a *App) SessionStart(ctx context.Context, id, workDir string) error {
+	_, err := a.sessionStartMemory(ctx, id, workDir)
+	return err
+}
+
+func (a *App) cachedSessionMemory(id, dir string) string {
+	if snapshot := a.sessionMemory.Load(); snapshot != nil && snapshot.id == id && snapshot.dir == dir && a.Config.Memory.Enabled {
+		return snapshot.text
+	}
+	return ""
+}
+
+func (a *App) sessionStartMemory(ctx context.Context, id, dir string) (string, error) {
+	if a == nil {
+		return "", nil
+	}
+	if dir == "" {
+		dir = a.Config.WorkDir
+	}
+	if snapshot := a.sessionMemory.Load(); snapshot != nil && snapshot.id == id && snapshot.dir == dir {
+		return snapshot.text, nil
+	}
+	text, err := a.projectMemoryContext(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	next := &sessionMemorySnapshot{id: id, dir: dir, text: text}
+	for {
+		prev := a.sessionMemory.Load()
+		if prev != nil && prev.id == id && prev.dir == dir {
+			return prev.text, nil
+		}
+		if a.sessionMemory.CompareAndSwap(prev, next) {
+			break
+		}
+	}
+	if a.Hooks.Enabled(hook.EventSessionStart) {
+		if _, err := a.Hooks.Run(ctx, hook.Event{Name: hook.EventSessionStart, SessionID: id, AgentID: "main", WorkDir: dir}); err != nil {
+			log.Printf("SessionStart hook: %v", err)
+		}
+	}
+	return text, nil
+}
 
 // Capture authorization and the runtime for this run, not a later checkpoint.
 func (a *App) memoryRefresh(current *session.Session) func(context.Context, []sdk.MessageParam) ([]engine.ContextItem, error) {

@@ -385,6 +385,13 @@ func (s *Server) slashSessions(ctx context.Context, sess *acpSession, persistenc
 	if err != nil {
 		return fmt.Sprintf("Could not list sessions: %v", err), nil
 	}
+	projectMetas := metas[:0]
+	for _, meta := range metas {
+		if session.SameWorkDir(meta.WorkDir, sess.workDir) {
+			projectMetas = append(projectMetas, meta)
+		}
+	}
+	metas = projectMetas
 	current := sess.persistID()
 	if len(metas) == 0 {
 		return fmt.Sprintf("No saved sessions yet. Current session: %s\nUse /new-session [name] to create one.", current), nil
@@ -712,6 +719,9 @@ func (s *Server) switchDiskSession(ctx context.Context, sess *acpSession, sessio
 	loaded, err := sess.application.Sessions.Load(ctx, session.SessionID(sessionName))
 	if err != nil {
 		return fmt.Sprintf("Could not switch session to %q: %v", sessionName, err), nil
+	}
+	if !session.SameWorkDir(loaded.Metadata.WorkDir, sess.workDir) {
+		return fmt.Sprintf("Could not switch session to %q: session does not belong to this project", sessionName), nil
 	}
 	sess.application.SanitizeLoadedSession(loaded)
 	if old := sess.persistID(); old != "" && old != sessionName {
