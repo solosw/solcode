@@ -173,9 +173,10 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriteCloser) error {
 			if err != nil {
 				_ = s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
 			} else if run != nil {
+				id := msg.ID
 				go func() {
 					if err := run(); err != nil {
-						_ = s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
+						_ = s.conn.ReplyError(id, JSONRPCInternalError, err.Error())
 					}
 				}()
 			}
@@ -279,6 +280,8 @@ func (s *Server) handleInitialize(msg jsonrpcMessage) error {
 			MCPCapabilities: MCPCapabilities{HTTP: true},
 			PromptCapabilities: PromptCapabilities{
 				Image:           true,
+				Audio:           true,
+				Video:           true,
 				EmbeddedContext: true,
 			},
 		},
@@ -383,49 +386,52 @@ func (s *Server) handleSessionList(ctx context.Context, msg jsonrpcMessage) erro
 			return s.conn.ReplyError(msg.ID, JSONRPCInvalidParams, "cwd must be an absolute path")
 		}
 		applyWorkDir(&cfg, params.Cwd)
+	} else {
+		// The singleton startup directory is not the project of this connection.
+		s.mu.Lock()
+		roots := make([]*acpSession, 0, len(s.sessions))
+		for _, root := range s.sessions {
+			roots = append(roots, root)
+		}
+		s.mu.Unlock()
+		known := false
+		for _, root := range roots {
+			root.mu.Lock()
+			projectConfig, workDir := root.cfg, root.workDir
+			root.mu.Unlock()
+			if !filepath.IsAbs(workDir) || (known && !session.SameWorkDir(cfg.WorkDir, workDir)) {
+				return s.conn.ReplyError(msg.ID, JSONRPCInvalidParams, "cwd is required when the connection project is unknown or ambiguous")
+			}
+			if !known {
+				cfg = projectConfig
+				cfg.WorkDir = workDir
+				known = true
+			}
+		}
+		if !known {
+			return s.conn.ReplyError(msg.ID, JSONRPCInvalidParams, "cwd is required before opening a project session")
+		}
 	}
 	if cfg.Session.Dir == "" {
 		cfg.Session.Dir = config.DefaultSessionDir(cfg.WorkDir)
 	}
-	dirs := []string{cfg.Session.Dir}
-	if params.Cwd == "" && cfg.Session.Dir == config.DefaultSessionDir(cfg.WorkDir) {
-		projects := filepath.Join(config.UserStateDir(), "projects")
-		entries, err := os.ReadDir(projects)
-		if err != nil && !os.IsNotExist(err) {
-			return s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
-		}
-		dirs = append(dirs, config.DefaultSessionDir(""))
-		for _, entry := range entries {
-			if entry.IsDir() {
-				dirs = append(dirs, filepath.Join(projects, entry.Name(), "sessions"))
-			}
-		}
+	entries, err := session.NewFileStore(cfg.Session.Dir).ListSummaries(ctx)
+	if err != nil {
+		return s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
 	}
 	var metas []session.Metadata
-	seenDirs := make(map[string]bool, len(dirs))
-	for _, dir := range dirs {
-		if seenDirs[dir] {
+	for _, saved := range entries {
+		if saved.HasSubagent || !session.SameWorkDir(saved.Metadata.WorkDir, cfg.WorkDir) {
 			continue
 		}
-		seenDirs[dir] = true
-		entries, err := session.NewFileStore(dir).ListSummaries(ctx)
-		if err != nil {
-			return s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
-		}
-		for _, saved := range entries {
-			if saved.HasSubagent || !filepath.IsAbs(saved.Metadata.WorkDir) ||
-				(params.Cwd != "" && filepath.Clean(saved.Metadata.WorkDir) != filepath.Clean(params.Cwd)) {
+		if !saved.HasMessages {
+			// An accepted ACP v2 prompt can be replayable before the first transcript checkpoint.
+			prompts, _ := readV2Prompts(cfg.Session.Dir, string(saved.Metadata.ID))
+			if len(prompts) == 0 {
 				continue
 			}
-			if !saved.HasMessages {
-				// An accepted ACP v2 prompt can be replayable before the first transcript checkpoint.
-				prompts, _ := readV2Prompts(dir, string(saved.Metadata.ID))
-				if len(prompts) == 0 {
-					continue
-				}
-			}
-			metas = append(metas, saved.Metadata)
 		}
+		metas = append(metas, saved.Metadata)
 	}
 	sort.SliceStable(metas, func(i, j int) bool { return metas[i].UpdatedAt.After(metas[j].UpdatedAt) })
 	type listedSession struct {
@@ -533,6 +539,7 @@ func (s *Server) prepareSessionPrompt(ctx context.Context, msg jsonrpcMessage) (
 		cancel()
 		return nil, s.conn.ReplyError(msg.ID, JSONRPCInvalidRequest, "session is already prompting")
 	}
+	msg.Params = nil // Release inline attachment data before starting the turn.
 	return func() error {
 		return s.runSessionPrompt(runCtx, msg, sess, prompt, false)
 	}, nil
@@ -840,12 +847,23 @@ func (s *Server) loadPersistedSession(ctx context.Context, sess *acpSession, req
 		// Before the first prompt, older ACP sessions may have saved only
 		// configuration. Require that durable record before recovering an
 		// empty transcript; an unknown ID must still fail to load.
-		if _, configErr := os.Stat(sess.configStatePath()); configErr != nil {
+		data, configErr := os.ReadFile(sess.configStatePath())
+		if configErr != nil {
 			if os.IsNotExist(configErr) {
 				return nil, err
 			}
 			return nil, fmt.Errorf("read session configuration: %w", configErr)
 		}
+		var saved savedSessionConfig
+		if err := json.Unmarshal(data, &saved); err != nil {
+			return nil, fmt.Errorf("invalid saved session configuration: %w", err)
+		}
+		if !session.SameWorkDir(saved.WorkDir, sess.workDir) {
+			return nil, session.NotFoundError{ID: session.SessionID(sess.id)}
+		}
+	}
+	if loaded != nil && !session.SameWorkDir(loaded.Metadata.WorkDir, sess.workDir) {
+		return nil, session.NotFoundError{ID: session.SessionID(sess.id)}
 	}
 	if err := sess.restoreConfig(ctx); err != nil {
 		return nil, err

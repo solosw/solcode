@@ -1,6 +1,7 @@
 package jevlocal
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -126,6 +127,24 @@ func softmaxTemp(logits []float32, temperature float64) []float64 {
 		out[i] /= sum
 	}
 	return out
+}
+
+// instructionText extracts a string from Question.Instructions.
+func instructionText(instructions any) string {
+	switch typed := instructions.(type) {
+	case nil:
+		return ""
+	case string:
+		return typed
+	case fmt.Stringer:
+		return typed.String()
+	default:
+		raw, err := json.Marshal(typed)
+		if err != nil {
+			return fmt.Sprint(typed)
+		}
+		return string(raw)
+	}
 }
 
 // planQuestions flattens systemone questions into OpenJev option groups.

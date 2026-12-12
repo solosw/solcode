@@ -143,9 +143,13 @@ func (bt *batchTool) invokePTC(ctx context.Context, uctx *UseContext, input json
 
 	var output strings.Builder
 	var images []ContentBlock
+	var mediaTokens []string
 	imageBytes := 0
 	withImages := func(content *ContentBlock) *ContentBlock {
 		content.Images = images
+		if len(mediaTokens) > 0 {
+			content.Text += "\n" + strings.Join(mediaTokens, "\n")
+		}
 		return content
 	}
 	outputRunes := 0
@@ -242,7 +246,12 @@ func (bt *batchTool) invokePTC(ctx context.Context, uctx *UseContext, input json
 					response["image_attached"] = true
 				}
 			default:
+				token := separateViewMedia(result.content)
 				response = store.put(result.content)
+				if token != "" {
+					mediaTokens = append(mediaTokens, token)
+					response["media_attached"] = true
+				}
 			}
 			if err := job.resolve(response); err != nil {
 				return failure("PTC script error: " + err.Error())

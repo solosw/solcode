@@ -1,11 +1,8 @@
 // Package yzma loads llama.cpp in-process through purego FFI and implements
 // organizer.LocalGenerator.
 //
-// No CGO is involved and llama.cpp is never compiled here: the shared library is
-// resolved at runtime and bound with purego, matching how internal/jevlocal and
-// internal/embedding already load ONNX Runtime. Loading a GGUF is slow, so it
-// happens on a background goroutine and callers poll Ready rather than blocking
-// startup.
+// SolCode binds llama.cpp at runtime through purego. The organizer loads GGUF
+// models on a background goroutine and reports readiness to callers.
 package yzma
 
 import (
@@ -119,54 +116,4 @@ func ModelPresent(path string) bool {
 	}
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
-}
-
-// LibraryVersionFile is the install record yzma writes next to the libraries.
-// It is read only to report which llama.cpp build is installed.
-const LibraryVersionFile = "yzma-install.json"
-
-// InstalledVersion reports the recorded llama.cpp build in dir, or "" when the
-// install record is missing. It is advisory: a missing record never blocks use.
-func InstalledVersion(dir string) string {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
-		return ""
-	}
-	data, err := os.ReadFile(filepath.Join(dir, LibraryVersionFile))
-	if err != nil {
-		return ""
-	}
-	// The record is JSON; extract the version without committing to its full
-	// schema so a future yzma release cannot break version reporting.
-	return extractJSONStringField(string(data), "version")
-}
-
-// extractJSONStringField pulls a top-level-ish "key": "value" pair out of JSON
-// text. It is intentionally forgiving; reporting a version is best-effort.
-func extractJSONStringField(text, key string) string {
-	marker := "\"" + key + "\""
-	index := strings.Index(text, marker)
-	if index < 0 {
-		return ""
-	}
-	rest := text[index+len(marker):]
-	colon := strings.Index(rest, ":")
-	if colon < 0 {
-		return ""
-	}
-	rest = strings.TrimSpace(rest[colon+1:])
-	if !strings.HasPrefix(rest, "\"") {
-		return ""
-	}
-	rest = rest[1:]
-	end := strings.Index(rest, "\"")
-	if end < 0 {
-		return ""
-	}
-	return strings.TrimSpace(rest[:end])
-}
-
-// PlatformLibraryHint describes where the library is expected, for error text.
-func PlatformLibraryHint(dir string) string {
-	return LibraryPath(ResolveLibraryDir(dir))
 }

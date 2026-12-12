@@ -20,8 +20,6 @@ import (
 	"sync"
 	"time"
 
-	scionagent "github.com/GoogleCloudPlatform/scion/pkg/agent"
-	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	scionruntime "github.com/GoogleCloudPlatform/scion/pkg/runtime"
 )
@@ -31,10 +29,6 @@ const nativeLogLimit = 64 * 1024
 
 var ErrUnsupported = errors.New("operation is unsupported by the native process runtime")
 
-// DeliveryHandler must return success only after the worker acknowledges the
-// request. Writing to its input pipe alone is not delivery confirmation.
-type DeliveryHandler func(context.Context, string, *agentcontrol.DeliverRequest) (int, agentcontrol.DeliverResponse, error)
-
 // NativeRuntime implements Scion's runtime contract with owned host processes.
 // It provides directory separation, not a filesystem or credential sandbox.
 type NativeRuntime struct {
@@ -43,11 +37,9 @@ type NativeRuntime struct {
 	args       []string
 	processes  map[string]*nativeProcess
 	closed     bool
-	delivery   DeliveryHandler
 }
 
 var _ scionruntime.Runtime = (*NativeRuntime)(nil)
-var _ scionagent.ConduitDeliverer = (*NativeRuntime)(nil)
 
 type nativeProcess struct {
 	cmd           *exec.Cmd
@@ -233,10 +225,6 @@ func (r *NativeRuntime) Run(ctx context.Context, cfg scionruntime.RunConfig) (st
 		return "", fmt.Errorf("start native worker: %w", err)
 	}
 	p.pid = cmd.Process.Pid
-	if r.delivery != nil {
-		cfg.Labels[scionagent.LabelConduitDeliver] = "true"
-		p.config.Labels = cfg.Labels
-	}
 	conn.wait = func() error { r.mu.Lock(); defer r.mu.Unlock(); return p.exitErr }
 	r.processes[id] = p
 	go func() {
@@ -522,27 +510,7 @@ func (r *NativeRuntime) ExecWithStdin(ctx context.Context, id string, args []str
 	err = owned.wait()
 	return logs.String(), err
 }
-func (r *NativeRuntime) SetDeliveryHandler(handler DeliveryHandler) {
-	r.mu.Lock()
-	r.delivery = handler
-	r.mu.Unlock()
-}
-func (r *NativeRuntime) DeliverMessage(ctx context.Context, id string, req *agentcontrol.DeliverRequest) (int, agentcontrol.DeliverResponse, error) {
-	r.mu.Lock()
-	handler := r.delivery
-	r.mu.Unlock()
-	if handler == nil {
-		return 0, agentcontrol.DeliverResponse{}, fmt.Errorf("%w: no native message handler", ErrUnsupported)
-	}
-	return handler(ctx, id, req)
-}
-func NewNativeManager(r *NativeRuntime, handler DeliveryHandler) *scionagent.AgentManager {
-	r.SetDeliveryHandler(handler)
-	manager := scionagent.NewManager(r).(*scionagent.AgentManager)
-	manager.SetConduitDeliverer(r)
-	manager.SetConduitDeliverRuntimes([]string{r.Name()})
-	return manager
-}
+
 func (r *NativeRuntime) Close(ctx context.Context) error {
 	r.mu.Lock()
 	r.closed = true

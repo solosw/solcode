@@ -72,7 +72,7 @@ func (s *Server) initializeV2(msg jsonrpcMessage) error {
 		"protocolVersion": 2,
 		"info":            ImplementationInfo{Name: "solcode", Title: "solcode", Version: s.version},
 		"capabilities": map[string]any{"session": map[string]any{
-			"prompt":       map[string]any{"image": struct{}{}, "embeddedContext": struct{}{}, "skill": map[string]any{"inline": struct{}{}}},
+			"prompt":       map[string]any{"image": struct{}{}, "audio": struct{}{}, "video": struct{}{}, "embeddedContext": struct{}{}, "skill": map[string]any{"inline": struct{}{}}},
 			"mcp":          map[string]any{"http": struct{}{}, "stdio": struct{}{}},
 			"systemPrompt": SystemPromptCapabilities{Mode: SystemPromptModes{Override: &struct{}{}}},
 		}},

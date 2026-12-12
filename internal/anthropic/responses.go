@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/solosw/solcode/internal/media"
 )
 
 // Responses is stateless here: the engine owns history, so every request sends
@@ -39,11 +40,12 @@ type responsesReasoning struct {
 
 type responsesTool struct {
 	Type        string `json:"type"`
-	Name        string `json:"name"`
+	Execution   string `json:"execution,omitempty"`
+	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
-	Parameters  any    `json:"parameters"`
+	Parameters  any    `json:"parameters,omitempty"`
 	// Existing tools allow optional properties; do not opt into strict schemas.
-	Strict bool `json:"strict"`
+	Strict *bool `json:"strict,omitempty"`
 }
 
 type responsesInputItem struct {
@@ -62,10 +64,14 @@ type responsesInputItem struct {
 }
 
 type responsesContentPart struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	ImageURL string `json:"image_url,omitempty"`
-	Refusal  string `json:"refusal,omitempty"`
+	Type      string `json:"type"`
+	Text      string `json:"text,omitempty"`
+	ImageURL  string `json:"image_url,omitempty"`
+	AudioURL  string `json:"audio_url,omitempty"`
+	FileID    string `json:"file_id,omitempty"`
+	Execution string `json:"execution,omitempty"`
+	ref       *media.Ref
+	Refusal   string `json:"refusal,omitempty"`
 }
 
 // Text is mandatory on text input parts, including an empty string; images
@@ -133,10 +139,24 @@ func (c *Client) createResponses(ctx context.Context, req MessageRequest) (*sdk.
 	if err != nil {
 		return nil, err
 	}
+	var usage sdk.Usage
+	if err := c.encodeResponsesMedia(ctx, &body, &usage); err != nil {
+		return nil, err
+	}
+	result, err := c.sendResponses(ctx, body, req)
+	if err != nil {
+		return nil, err
+	}
+	addVideoUsage(&result.Usage, usage)
+	return result, nil
+}
+
+func (c *Client) sendResponses(ctx context.Context, body responsesRequest, req MessageRequest) (*sdk.Message, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses request: %w", err)
 	}
+	raw = redactMediaTokens(raw)
 	client := c.http
 	if client == nil {
 		client = http.DefaultClient
@@ -185,7 +205,7 @@ func buildResponsesRequest(req MessageRequest) (responsesRequest, error) {
 	for _, tool := range toOpenAITools(req.Tools) {
 		out.Tools = append(out.Tools, responsesTool{
 			Type: "function", Name: tool.Function.Name,
-			Description: tool.Function.Description, Parameters: tool.Function.Parameters,
+			Description: tool.Function.Description, Parameters: tool.Function.Parameters, Strict: new(bool),
 		})
 	}
 	if req.Effort != "" || (req.Thinking && req.ThinkingText) {
@@ -209,11 +229,17 @@ func buildResponsesRequest(req MessageRequest) (responsesRequest, error) {
 		for _, block := range message.Content {
 			switch {
 			case block.OfText != nil:
-				partType := "input_text"
-				if role == "assistant" {
-					partType = "output_text"
+				if role == "user" {
+					for _, p := range splitMedia(block.OfText.Text) {
+						parts = append(parts, responsesContentPart{Type: "input_text", Text: p.Text, ref: p.ref})
+					}
+				} else {
+					partType := "input_text"
+					if role == "assistant" {
+						partType = "output_text"
+					}
+					parts = append(parts, responsesContentPart{Type: partType, Text: block.OfText.Text})
 				}
-				parts = append(parts, responsesContentPart{Type: partType, Text: block.OfText.Text})
 			case block.OfThinking != nil:
 				// Native Anthropic signatures and plain summaries are not valid
 				// Responses input; only replay our opaque Responses envelope.
@@ -247,21 +273,23 @@ func buildResponsesRequest(req MessageRequest) (responsesRequest, error) {
 			case block.OfToolResult != nil:
 				flush()
 				tool := block.OfToolResult
-				text, images, err := toolResultOpenAIContent(tool)
+				text, attachments, err := toolResultOpenAIContent(tool)
 				if err != nil {
 					return responsesRequest{}, err
 				}
 				out.Input = append(out.Input, responsesInputItem{
 					Type: "function_call_output", CallID: tool.ToolUseID, Output: &text,
 				})
-				// Match the existing vision transport: keep tool output as text and
-				// send the pixels in a following user message.
-				if len(images) > 0 {
-					imageParts := []responsesContentPart{{Type: "input_text", Text: fmt.Sprintf("[image from tool result tool_call_id=%s]", tool.ToolUseID)}}
-					for _, image := range images {
-						imageParts = append(imageParts, responsesContentPart{Type: "input_image", ImageURL: image.ImageURL.URL})
+				if len(attachments) > 0 {
+					attachmentParts := []responsesContentPart{{Type: "input_text", Text: fmt.Sprintf("[media from tool result tool_call_id=%s]", tool.ToolUseID)}}
+					for _, p := range attachments {
+						if p.ref != nil {
+							attachmentParts = append(attachmentParts, responsesContentPart{ref: p.ref})
+							continue
+						}
+						attachmentParts = append(attachmentParts, responsesContentPart{Type: "input_image", ImageURL: p.ImageURL.URL})
 					}
-					out.Input = append(out.Input, responsesInputItem{Type: "message", Role: "user", Content: imageParts})
+					out.Input = append(out.Input, responsesInputItem{Type: "message", Role: "user", Content: attachmentParts})
 				}
 			}
 		}

@@ -43,11 +43,13 @@ type Options struct {
 // Client is a thin wrapper around the official Anthropic Go SDK, with an optional
 // OpenAI Chat Completions and Responses transports for compatible gateways.
 type Client struct {
-	sdk     sdk.Client
-	format  string
-	apiKey  string
-	baseURL string
-	http    *http.Client
+	sdk         sdk.Client
+	format      string
+	apiKey      string
+	baseURL     string
+	http        *http.Client
+	videos      videoCache
+	mediaInputs map[string]map[string]bool
 }
 
 func NewClient(opts Options) *Client {
@@ -116,6 +118,7 @@ func (c *Client) createAnthropic(ctx context.Context, req MessageRequest) (*sdk.
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
+	body = redactMediaTokens(body)
 	endpoint := strings.TrimRight(c.baseURL, "/")
 	if endpoint == "" {
 		endpoint = "https://api.anthropic.com"

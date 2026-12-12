@@ -117,6 +117,22 @@ func (r *nativeSubagentRunner) RunSession(ctx context.Context, req agent.Session
 	if err != nil {
 		return fail(err)
 	}
+	archiveDir, err := os.MkdirTemp("", "solcode-worker-ipc-*")
+	if err != nil {
+		return fail(err)
+	}
+	defer func() {
+		if err := os.RemoveAll(archiveDir); err != nil {
+			cleanupError := "clean worker archives: " + err.Error()
+			if result.Error == "" {
+				result.Error = cleanupError
+			} else {
+				result.Error += "; " + cleanupError
+			}
+			result.NoRetry = true
+		}
+	}()
+	init.ArchiveDir = archiveDir
 	init.Agent, init.Snapshot, init.ParentContext, init.RecoveryNote = cfg, req.Snapshot, cfg.ParentContext, cfg.RecoveryNote
 	// The worker may persist its final checkpoint after model cancellation.
 	// Its process lifetime is bounded independently by the parent's cleanup path.

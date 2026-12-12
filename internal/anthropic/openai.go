@@ -12,6 +12,7 @@ import (
 	"time"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/solosw/solcode/internal/media"
 )
 
 // OpenAI chat/completions request/response types used for the compatible
@@ -52,9 +53,12 @@ type openAIChatMessage struct {
 }
 
 type openAIContentPart struct {
-	Type     string          `json:"type"`
-	Text     string          `json:"text,omitempty"`
-	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+	Type       string          `json:"type"`
+	Text       string          `json:"text,omitempty"`
+	ImageURL   *openAIImageURL `json:"image_url,omitempty"`
+	VideoURL   *openAIImageURL `json:"video_url,omitempty"`
+	InputAudio *chatAudio      `json:"input_audio,omitempty"`
+	ref        *media.Ref
 }
 
 type openAIImageURL struct {
@@ -125,10 +129,12 @@ func (c *Client) createOpenAI(ctx context.Context, req MessageRequest) (*sdk.Mes
 	if err != nil {
 		return nil, err
 	}
+	c.encodeChatMedia(&body)
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal openai request: %w", err)
 	}
+	raw = redactMediaTokens(raw)
 	endpoint := c.baseURL + "/v1/chat/completions"
 	client := c.http
 	if client == nil {
@@ -326,46 +332,37 @@ func toOpenAIMessage(message sdk.MessageParam) ([]openAIChatMessage, error) {
 }
 
 func toOpenAIUserMessages(message sdk.MessageParam) ([]openAIChatMessage, error) {
-	// OpenAI expects tool results as separate role=tool messages.
-	// Multimodal images inside tool_result are not reliably accepted on role=tool,
-	// so we emit the tool text first and follow with a user message that carries
-	// the actual image_url parts (ViewImage / multimodal tool results).
-	var out []openAIChatMessage
+	// All tool calls need replies before the following user attachments.
+	var out, attachments []openAIChatMessage
 	var parts []openAIContentPart
-	var plain strings.Builder
 
 	for _, block := range message.Content {
 		switch {
 		case block.OfToolResult != nil:
 			tr := block.OfToolResult
-			text, images, err := toolResultOpenAIContent(tr)
+			text, mediaParts, err := toolResultOpenAIContent(tr)
 			if err != nil {
 				return nil, err
 			}
-			if text == "" && len(images) > 0 {
-				text = "Image content follows for this tool result."
+			if text == "" && len(mediaParts) > 0 {
+				text = "Media content follows for this tool result."
 			}
 			out = append(out, openAIChatMessage{
 				Role:       "tool",
 				ToolCallID: tr.ToolUseID,
 				Content:    text,
 			})
-			if len(images) > 0 {
-				// Dedicated user turn so vision models actually receive the pixels.
-				imgParts := make([]openAIContentPart, 0, len(images)+1)
-				imgParts = append(imgParts, openAIContentPart{
+			if len(mediaParts) > 0 {
+				attachment := make([]openAIContentPart, 0, len(mediaParts)+1)
+				attachment = append(attachment, openAIContentPart{
 					Type: "text",
-					Text: fmt.Sprintf("[image from tool result tool_call_id=%s]", tr.ToolUseID),
+					Text: fmt.Sprintf("[media from tool result tool_call_id=%s]", tr.ToolUseID),
 				})
-				imgParts = append(imgParts, images...)
-				out = append(out, openAIChatMessage{Role: "user", Content: imgParts})
+				attachment = append(attachment, mediaParts...)
+				attachments = append(attachments, openAIChatMessage{Role: "user", Content: attachment})
 			}
 		case block.OfText != nil:
-			if plain.Len() > 0 {
-				plain.WriteString("\n")
-			}
-			plain.WriteString(block.OfText.Text)
-			parts = append(parts, openAIContentPart{Type: "text", Text: block.OfText.Text})
+			parts = append(parts, splitMedia(block.OfText.Text)...)
 		case block.OfImage != nil:
 			url, err := imageDataURL(block.OfImage)
 			if err != nil {
@@ -378,6 +375,7 @@ func toOpenAIUserMessages(message sdk.MessageParam) ([]openAIChatMessage, error)
 		}
 	}
 
+	out = append(out, attachments...)
 	if len(parts) == 0 {
 		return out, nil
 	}
@@ -386,18 +384,24 @@ func toOpenAIUserMessages(message sdk.MessageParam) ([]openAIChatMessage, error)
 		out = append(out, openAIChatMessage{Role: "user", Content: parts[0].Text})
 		return out, nil
 	}
-	hasImage := false
+	hasMedia := false
 	for _, p := range parts {
-		if p.Type == "image_url" {
-			hasImage = true
+		if p.Type != "text" {
+			hasMedia = true
 			break
 		}
 	}
-	if !hasImage {
+	if !hasMedia {
+		var plain strings.Builder
+		for _, part := range parts {
+			if plain.Len() > 0 {
+				plain.WriteByte('\n')
+			}
+			plain.WriteString(part.Text)
+		}
 		out = append(out, openAIChatMessage{Role: "user", Content: plain.String()})
 		return out, nil
 	}
-	// Keep text+image as a single multimodal user message for @image attachments.
 	out = append(out, openAIChatMessage{Role: "user", Content: parts})
 	return out, nil
 }
@@ -450,38 +454,39 @@ func messageTextContent(message sdk.MessageParam) string {
 	return b.String()
 }
 
-func toolResultText(tr *sdk.ToolResultBlockParam) string {
-	text, _, _ := toolResultOpenAIContent(tr)
-	return text
-}
-
-// toolResultOpenAIContent extracts caption text and any image parts from an
-// Anthropic tool_result block. Images are returned as OpenAI image_url parts.
 func toolResultOpenAIContent(tr *sdk.ToolResultBlockParam) (string, []openAIContentPart, error) {
 	if tr == nil {
 		return "", nil, nil
 	}
 	var b strings.Builder
-	var images []openAIContentPart
+	var attachments []openAIContentPart
 	for _, part := range tr.Content {
 		switch {
 		case part.OfText != nil:
 			if b.Len() > 0 {
 				b.WriteString("\n")
 			}
-			b.WriteString(part.OfText.Text)
+			var captions []string
+			for _, p := range splitMedia(part.OfText.Text) {
+				if p.ref != nil {
+					attachments = append(attachments, p)
+				} else {
+					captions = append(captions, p.Text)
+				}
+			}
+			b.WriteString(strings.Join(captions, "\n"))
 		case part.OfImage != nil:
 			url, err := imageDataURL(part.OfImage)
 			if err != nil {
 				return "", nil, err
 			}
-			images = append(images, openAIContentPart{
+			attachments = append(attachments, openAIContentPart{
 				Type:     "image_url",
 				ImageURL: &openAIImageURL{URL: url},
 			})
 		}
 	}
-	return b.String(), images, nil
+	return b.String(), attachments, nil
 }
 
 func imageDataURL(img *sdk.ImageBlockParam) (string, error) {

@@ -18,6 +18,10 @@ import (
 func promptToText(blocks []ContentBlock, workDir string) string {
 	var parts []string
 	for _, block := range blocks {
+		if text, ok := promptMedia(block, workDir); ok {
+			parts = append(parts, text)
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(block.Type)) {
 		case "", "text":
 			if text := strings.TrimSpace(block.Text); text != "" {

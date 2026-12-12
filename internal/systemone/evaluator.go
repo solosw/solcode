@@ -15,8 +15,7 @@ const (
 
 // Evaluator answers typed System One questions against a state.
 //
-// *Client is the hosted API implementation. A local ONNX evaluator can satisfy
-// the same interface without changing Decider or any routing/guardrail caller.
+// The hosted API client and the local GGUF evaluator implement this interface.
 type Evaluator interface {
 	Ask(ctx context.Context, state any, questions map[string]Question) (Answers, Usage, error)
 	Configured() bool

@@ -379,23 +379,6 @@ func TestGeneratorName(t *testing.T) {
 	}
 }
 
-func TestInstalledVersionMissingRecord(t *testing.T) {
-	if got := InstalledVersion(t.TempDir()); got != "" {
-		t.Fatalf("InstalledVersion() = %q, want empty without an install record", got)
-	}
-}
-
-func TestInstalledVersionReadsRecord(t *testing.T) {
-	dir := t.TempDir()
-	record := `{"version":"b9433","processor":"cpu"}`
-	if err := os.WriteFile(filepath.Join(dir, LibraryVersionFile), []byte(record), 0o644); err != nil {
-		t.Fatalf("write record: %v", err)
-	}
-	if got := InstalledVersion(dir); got != "b9433" {
-		t.Fatalf("InstalledVersion() = %q, want b9433", got)
-	}
-}
-
 // TestSilentLoggingIsWired documents that the load path installs llama.cpp's
 // silent logger. Without LogSet(LogSilent()), CUDA graph reuse lines flood
 // stderr on every token and drown live-test / TUI output. This unit test only

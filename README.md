@@ -4,12 +4,12 @@ A terminal-based coding agent powered by Claude (Anthropic API) that can read, w
 
 ## Features
 
-- **Interactive TUI** — Rich terminal UI built with [Bubble Tea](https://github.com/charmbracelet/bubbletea), with streaming text, inline diff rendering, syntax highlighting, timestamps, thinking indicators, and permission dialogs.
+- **Interactive TUI** — The complete [Martty](https://github.com/openma-ai/Martty) ACP client (MIT, Rust/ratatui), with streamed reasoning, tool calls, permissions, model settings and durable sessions. `solcode` starts this client, which connects through `solcode --acp` to the shared backend.
 - **@ file attachments** — Type `@` to autocomplete and attach files from the working directory. Text files are inlined into the prompt; images are converted to multimodal image blocks for the model.
 - **Persistent sessions** — Reload saved conversation history with its original message timestamps. Project-scoped runtime state is stored outside the source tree under `~/.solcode/projects/<safe-project-path>/` (sessions, Gomemory database, todos, and knowledge graph).
 - **Batch mode** — Run one-shot prompts non-interactively via `-prompt`.
 - **ACP (Agent Client Protocol)** — Speak JSON-RPC over stdio with `solcode --acp` (or `solcode acp`) so editors like Zed can drive the same agent loop as the TUI. Supports streaming updates, permissions, cancel, session modes/load, tool-call diffs, ACP `plan` updates from `TodoWrite`, capability-gated client `fs/read_text_file` / `fs/write_text_file`, [standard subagent session updates](docs/acp-subagents.md), and [client-owned terminals](docs/acp-terminals.md) when `terminal: true` is negotiated.
-- **Multi-model support** — Configure multiple LLM providers and models, switch at runtime with `/model` (current provider only) and `/provider`, or add them directly from their dialogs.
+- **Multi-model support** — Configure multiple LLM providers and models in settings; select the session model, effort and permission mode through ACP configuration options in the client.
 - **Native Anthropic transport** — The Anthropic Messages API uses a handwritten HTTP/JSON/SSE client, including streaming text, thinking, and tool-input deltas; the official SDK remains only for internal message compatibility.
 - **Embedded CodeGraph** — Releases bundle the lightweight native CodeGraph-Rust v0.55.2 executable, with no Node/Python runtime. Projects index automatically in the background and stay updated through the upstream shared daemon and watcher; the core `CodeGraph` tool queries symbols, call paths and refactoring impact. No external MCP setup required. Indexes live in `~/.solcode/projects/<project-id>/codegraph/`, outside the source tree; older project-local indexes are left untouched; see [runtime and build details](docs/codegraph-runtime.md).
 - **20+ built-in tools** — Bash / Task (long-running calls automatically yield to the background with completion notifications), ImageGenerate / ImageEdit (OpenAI-format Images API, auto-discovered or separately configurable), ComputerUse (embedded open-computer-use native runtime; on by default), Edit, Write, View (text and images), Grep, Glob, LS, Diff, Fetch, WebSearch, LSP, MCP, TodoWrite, WriteMemory, search_context, AskUser, Task (orchestrates internal Subagent workers), and more.
@@ -85,6 +85,16 @@ git clone https://github.com/solosw/solcode.git && cd solcode
 ./scripts/build-computeruse.sh master "$(go env GOOS)" "$(go env GOARCH)" tar.gz
 ```
 
+Interactive source builds also need the Martty companion (Rust/Cargo and Git):
+
+```bash
+bash scripts/build-tui.sh ./dist
+GOWORK=off go build -o ./dist/solcode ./cmd/solcode
+./dist/solcode
+```
+
+Release archives include `solcode-tui` (`solcode-tui.exe` on Windows) and its MIT notice alongside `solcode`. Keep both executables together. For a separate Martty installation, set `SOLCODE_TUI` to its executable path or put `martty` on PATH. IDE ACP and batch usage do not require this companion.
+
 **How binaries are published**
 
 | Trigger | Release tag | Asset names | Install default |
@@ -102,11 +112,10 @@ Local computer-use build (matches CI):
 ### Prerequisites
 
 - An Anthropic API key (set `ANTHROPIC_API_KEY` environment variable)
-- For source builds only: Go 1.26.2+ (toolchain pin in `go.mod`)
+- For source builds use Go 1.26.11 or later as specified in `go.mod`.
 - Optional: language servers on `PATH` for the [LSP](#lsp-language-server-protocol) tool (e.g. `gopls`, `pyright-langserver`)
-- Optional local Jev: OpenJev/Laya model directory; local defaults to `engine=ort` (CPU ONNX Runtime auto-installed under `~/.solcode/lib` on Windows/Linux when missing). ORT loads in the background so startup is not blocked; early decisions may use deterministic fallbacks until the session is ready
-- Optional local ORT GPU: default is CPU; set `ort.gpu=true` and install a CUDA-capable ORT build (see [Local ORT GPU](#local-ort-gpu-optional))
-- Optional local memory organizer: a GGUF model you supply plus the `llama.cpp` shared library, loaded in-process via [yzma](https://github.com/hybridgroup/yzma) (no CGO). Get the library from the Web UI or `yzma install` (see [Memory organizer](#memory-organizer-optional))
+- Local Jev requires a Kev GGUF model and a compatible GPU build of llama.cpp.
+- The local memory organizer uses a GGUF model and the same llama.cpp library through [yzma](https://github.com/hybridgroup/yzma). See [Memory organizer](#memory-organizer-optional) for setup.
 
 ### First run
 
@@ -207,7 +216,15 @@ The calling web application owns the conversation and model inference. MCP reque
 
 In BatchTool PTC, `tools.Name(input)` can call the enabled public built-in tools, including `Diff`, `LSP`, `CodeGraph`, and `Task`. Every child call still passes through the normal permissions, agent allowlists, and hooks. Nested BatchTool calls, MCP tools, and hidden legacy tools are excluded. Reads may run concurrently; other calls run sequentially.
 
-`View` reads either text or images from `path`. Text supports `offset` and `limit`; images are attached as vision content, including when called through PTC. Scripts receive the caption and `image_attached` flag, without image bytes in the JS result. `Patch`, `Wait`, and the separate `ViewImage` tool have been removed; Bash and Task still handle their own waiting.
+`View` reads text, images, audio and video from `path`. Text supports `offset` and `limit`; images are attached as vision content, including when called through PTC. Scripts receive the caption and `image_attached` flag, without image bytes in the JS result. `Patch`, `Wait`, and the separate `ViewImage` tool have been removed; Bash and Task still handle their own waiting.
+
+### Audio and video understanding
+
+Try `Summarize @meeting.wav` or `Find the UI error in @"screen recording.mp4"`. Use project-local paths for attachments and file URIs. ACP accepts inline audio, video and embedded media resources. SolCode stores inline uploads under `.solcode/acp-uploads/` in the project. Keep private recordings out of version control. The agent can also use `View` directly or through BatchTool. PTC scripts receive captions and `media_attached`.
+
+- Responses uses audio data URLs and hosted video reads for `gpt-6.3-astra`. Video requires the provider's Files API and server-side `video_read`. Uploads request a one-hour expiration. When client tools are present, a separate billable video analysis supplies observations to the main request. A new question may trigger another analysis.
+- Chat Completions uses `input_audio` for GPT audio models (use WAV or MP3). Compatible Gemini 2.5 Pro and Flash endpoints can receive audio and the `video_url` extension. For other compatible endpoints enable `"audio_input": true` or `"video_input": true` on the model entry in `providers[].models[]`. Check the provider's accepted codecs and tool support before enabling these options.
+- The media budget is 32 MiB per file and per model request, measured before encoding. Recent messages take priority. History stores references backed by metadata in the user cache. Keep the original files available. Missing references, unsupported models and omitted media produce text notices in model input. No local transcoding is performed.
 
 ### Image generation / edit (optional)
 
@@ -233,9 +250,8 @@ Env fallbacks: `OPENAI_API_KEY`, `OPENAI_IMAGE_BASE_URL` / `OPENAI_BASE_URL`. Us
 
 Desktop accessibility, screenshots, and app-scoped input use the native binary
 from [open-codex-computer-use](https://github.com/iFurySt/open-codex-computer-use).
-The legacy robotgo tool is **disabled**, even in old `-tags computeruse` builds.
-Existing enabled-only settings do **not** opt into the new backend. Enable it
-explicitly, or turn Computer Use on in the settings UI:
+Existing enabled-only settings leave the native backend off. To enable it,
+set both fields in your settings file.
 
 ```json
 {
@@ -249,9 +265,7 @@ explicitly, or turn Computer Use on in the settings UI:
 Release builds embed the **v1.1.1** upstream runtime, pinned by SHA256 in
 `internal/computeruse/bundle/release.json`. The historical `_computeruse` asset
 suffix is retained for installer compatibility, but the SolCode host is now
-built with **CGO disabled**, without robotgo or native GUI build toolchains.
-Legacy ONNX Runtime inference is unavailable in pure-Go builds (CGO builds retain
-it); the current GGUF local-model backend is unchanged.
+built with **CGO disabled**. Local models use GGUF in both CGO and pure-Go builds.
 The first call extracts the verified runtime into `~/.solcode/computer-use/`;
 there are no runtime downloads, npm installs, or Node dependencies. On macOS,
 the complete signed `.app` bundle (including helpers and resources) is retained.
@@ -328,12 +342,6 @@ before writing new questions.
 Env fallbacks: `TYPESAFE_API_KEY`, `TYPESAFE_BASE_URL` (or the `*_env` fields).
 Everything is off by default, and `enabled` without a resolvable `api_key` is
 treated as off.
-
-Both this and Computer Use are also configurable from the Web UI
-(`/workflow-ui` → **Settings** → *Features* / *Jev (System One)*). Saving writes
-to `~/.solcode/settings.local.json` and reloads the running app, so no restart
-is needed. The UI never receives a stored API key back — it only reports whether
-one is set, and leaving the field blank keeps the existing key.
 
 **What it does when enabled**
 
@@ -424,13 +432,12 @@ Embedding independently supports `memory.embedding.type="api"` with its own
 OpenAI-compatible embeddings endpoint, model and credentials. Its base URL
 is the API root (usually ending in `/v1`). See the combined
 [API model configuration example](examples/settings/settings.models.api.example.json).
-Both backends can also be configured from Web UI → Settings.
 
 **What you need to provide for local mode**
 
 | Piece | How to get it | Notes |
 |---|---|---|
-| llama.cpp shared library | **Web UI download** (see below), or `yzma install` | Platform-specific binary; solcode binds it at runtime |
+| llama.cpp shared library | Run `yzma install` as shown below | SolCode loads the platform-specific library at runtime. |
 | GGUF model | **Your own file** | Not downloaded by solcode; pick the size you can afford |
 
 ```json
@@ -462,32 +469,17 @@ See also [`examples/settings/settings.memory.organizer.example.json`](examples/s
 
 **Getting the llama.cpp library**
 
-Two ways — both need no compiler and no CGO.
-
-*From the Web UI* — open `/workflow-ui` → **Settings** → *Memory Organizer*,
-select *Local GGUF* and press **Download llama.cpp library**. The
-settings card shows whether the model file and the library were found on disk,
-and the download runs in the background with a progress bar. Leave the page if
-you like; reopening it resumes showing the install state.
-
-*From the CLI* — use the `yzma` tool, which fetches a build matching your yzma
-version:
+Use the yzma version pinned in `go.mod` to fetch a matching llama.cpp build.
+The example uses Metal on macOS. For CUDA on Windows or Linux, replace `metal`
+with `cuda` and use the library directory under your home folder.
 
 ```bash
-go install github.com/hybridgroup/yzma/cmd/yzma@latest
-yzma install --processor metal        # macOS; use cuda on Windows/Linux
-yzma install -l /path/to/libs         # equivalent to YZMA_LIB
+go install github.com/hybridgroup/yzma@v1.28.0
+yzma install --processor metal --lib "$HOME/.solcode/lib/llama"
 ```
 
-**The library and the yzma version must match.** Letting `yzma install` (or the
-Web UI button) choose the build is the reliable path; pointing `YZMA_LIB` at a
-random `llama.cpp` build may fail to bind. The settings card reports the
-installed build when the record is present.
-
-**Restart after downloading.** The library is bound process-wide at load time,
-so a completed download does not take effect until solcode restarts. The probe
-line updates immediately, but the in-memory generator still uses the old
-binding.
+Restart the SolCode backend after replacing a loaded library so the process
+binds the new version.
 
 **Where things live** (all under your home directory by default):
 
@@ -504,8 +496,7 @@ Env override: YZMA_LIB for the library directory. Model files always resolve und
 - Loading a multi-gigabyte GGUF takes seconds to tens of seconds. The loader is
   written to run on a background goroutine so startup is never blocked, and to
   report itself unavailable until ready.
-- The UI automatically selects Metal on macOS and CUDA on Windows/Linux.
-  No CPU/GPU selector or automatic CPU retry is available.
+- SolCode selects Metal on macOS and CUDA on Windows/Linux.
 - The organizer validates its own output: candidates with an unknown kind or
   containing secrets are discarded rather than kept.
 
@@ -547,8 +538,7 @@ or API fallback.
 Old ONNX controls (model_dir, dtype, engine=ort, ort_lib, ort.gpu) are obsolete
 and removed on settings save. Existing organizer/embedding model_path values
 migrate to filenames; move the corresponding weights to ~/.solcode/models if
-necessary. ONNX weights are not converted automatically. Legacy ONNX adapter
-code remains for existing low-level tests but is no longer wired into the app.
+necessary. ONNX weights are not converted automatically.
 
 ### Context and tool-result handling
 

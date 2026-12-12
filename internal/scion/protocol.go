@@ -15,9 +15,10 @@ import (
 	"github.com/solosw/solcode/internal/tool"
 )
 
-const WorkerProtocolVersion = 1
+const WorkerProtocolVersion = 2
 
 type WorkerInit struct {
+	ArchiveDir           string `json:"archive_dir,omitempty"`
 	Version              int
 	Config               config.Config
 	Agent                agent.AgentConfig
@@ -69,6 +70,7 @@ type WorkerEvents struct {
 }
 
 type WorkerFrame struct {
+	Archives       map[string]string `json:"archives,omitempty"`
 	Kind           string
 	MemoryRead     *tool.MemoryReadRequest  `json:"memory_read,omitempty"`
 	MemoryResult   *tool.MemoryReadResult   `json:"memory_result,omitempty"`
@@ -93,13 +95,14 @@ type WorkerFrame struct {
 // WorkerPeer multiplexes requests while a tool waits for a parent answer. EOF
 // cancels its context, including model calls and host tools still in flight.
 type WorkerPeer struct {
-	ctx     context.Context
-	cancel  context.CancelCauseFunc
-	write   func(context.Context, WorkerFrame) error
-	handle  func(context.Context, WorkerFrame) (WorkerFrame, error)
-	seq     atomic.Uint64
-	mu      sync.Mutex
-	pending map[uint64]chan WorkerFrame
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	write    func(context.Context, WorkerFrame) error
+	handle   func(context.Context, WorkerFrame) (WorkerFrame, error)
+	seq      atomic.Uint64
+	mu       sync.Mutex
+	pending  map[uint64]chan WorkerFrame
+	archives *workerArchives
 }
 
 func NewWorkerPeer(ctx context.Context, input io.Reader, write func(context.Context, WorkerFrame) error, handle func(context.Context, WorkerFrame) (WorkerFrame, error)) *WorkerPeer {
@@ -113,6 +116,16 @@ func (p *WorkerPeer) Close()                   { p.cancel(io.EOF) }
 func (p *WorkerPeer) Notify(ctx context.Context, frame WorkerFrame) error {
 	if err := context.Cause(p.ctx); err != nil {
 		return err
+	}
+	if err := p.configureArchives(frame, true); err != nil {
+		return err
+	}
+	if archives := p.archiveTransport(); archives != nil {
+		var err error
+		frame, err = archives.externalize(ctx, frame)
+		if err != nil {
+			return err
+		}
 	}
 	return p.write(ctx, frame)
 }
@@ -153,6 +166,21 @@ func (p *WorkerPeer) read(input io.Reader) {
 		if err := decoder.Decode(&frame); err != nil {
 			p.cancel(fmt.Errorf("worker protocol closed: %w", err))
 			return
+		}
+		if err := p.configureArchives(frame, false); err != nil {
+			p.cancel(err)
+			return
+		}
+		if len(frame.Archives) > 0 {
+			archives := p.archiveTransport()
+			if archives == nil {
+				p.cancel(fmt.Errorf("worker archives are not configured"))
+				return
+			}
+			if err := archives.hydrate(p.ctx, &frame); err != nil {
+				p.cancel(err)
+				return
+			}
 		}
 		if frame.Kind == "reply" {
 			p.mu.Lock()

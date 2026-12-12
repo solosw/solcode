@@ -14,6 +14,7 @@ import (
 
 	"github.com/solosw/solcode/internal/config"
 	"github.com/solosw/solcode/internal/permission"
+	"github.com/solosw/solcode/internal/session"
 )
 
 type configChangeError struct {
@@ -88,9 +89,10 @@ func selectSessionModel(cfg config.Config, provider, model string) (config.Confi
 // from the transcript so a running prompt cannot overwrite a confirmed config
 // with an older in-memory Session during its final save.
 type savedSessionConfig struct {
-	Model  string          `json:"model"`
-	Mode   permission.Mode `json:"mode"`
-	Effort string          `json:"effort"`
+	WorkDir string          `json:"workDir,omitempty"`
+	Model   string          `json:"model"`
+	Mode    permission.Mode `json:"mode"`
+	Effort  string          `json:"effort"`
 }
 
 func (sess *acpSession) configStatePath() string {
@@ -106,7 +108,7 @@ func (sess *acpSession) saveConfigLocked(next config.Config) error {
 		return nil
 	}
 	_, model := configModelChoices(next)
-	return config.SaveLocalOverrides(path, map[string]any{"model": model, "mode": next.PermissionMode, "effort": next.Effort})
+	return config.SaveLocalOverrides(path, map[string]any{"workDir": sess.workDir, "model": model, "mode": next.PermissionMode, "effort": next.Effort})
 }
 
 // commitConfigLocked is shared by set_config_option and legacy set_mode.
@@ -150,6 +152,13 @@ func (sess *acpSession) restoreConfig(ctx context.Context) error {
 	var saved savedSessionConfig
 	if err := json.Unmarshal(data, &saved); err != nil {
 		return fmt.Errorf("invalid saved session configuration: %w", err)
+	}
+	if saved.WorkDir == "" {
+		sess.configNotices = append(sess.configNotices, "Saved configuration has no project ownership; using the current defaults.")
+		return nil
+	}
+	if !session.SameWorkDir(saved.WorkDir, sess.workDir) {
+		return fmt.Errorf("saved session configuration does not belong to this project")
 	}
 	next := sess.cfg
 	choices, _ := configModelChoices(next)

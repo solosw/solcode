@@ -68,6 +68,11 @@ func (s *Server) prepareV2Prompt(ctx context.Context, msg jsonrpcMessage) (func(
 		if err := json.Unmarshal(raw, &blocks[i]); err != nil {
 			return nil, s.conn.ReplyError(msg.ID, JSONRPCInvalidParams, err.Error())
 		}
+		// Store the same local reference we send to the engine, never the inline media payload.
+		if text, ok := promptMedia(blocks[i], sess.workDir); ok {
+			blocks[i] = ContentBlock{Type: "text", Text: text}
+			params.Prompt[i], _ = json.Marshal(blocks[i])
+		}
 	}
 	prompt, inline, err := sess.v2PromptText(blocks)
 	if err != nil {
@@ -125,6 +130,7 @@ func (s *Server) prepareV2Prompt(ctx context.Context, msg jsonrpcMessage) (func(
 		sess.endPrompt()
 		return nil, err
 	}
+	msg.Params = nil // Release inline attachment data before starting the turn.
 	return func() error {
 		s.emitV2UserPrompt(sess.id, record, true)
 		s.emitV2State(sess.id, "running", "", nil)

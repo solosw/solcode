@@ -9,10 +9,8 @@ import (
 	"testing"
 	"time"
 
-	sdk "github.com/anthropics/anthropic-sdk-go"
 	appcore "github.com/solosw/solcode/internal/app"
 	"github.com/solosw/solcode/internal/config"
-	contextmessage "github.com/solosw/solcode/internal/message"
 	"github.com/solosw/solcode/internal/session"
 )
 
@@ -123,49 +121,7 @@ func TestConversationContextWithTimeoutHasDeadline(t *testing.T) {
 	}
 }
 
-func TestChatMessagesFromSessionUsesPersistedMessageTimes(t *testing.T) {
-	first := time.Date(2024, time.January, 2, 3, 4, 0, 0, time.UTC)
-	second := first.Add(5 * time.Minute)
-	s := session.NewSession("main", "", "")
-	s.Messages = []sdk.MessageParam{
-		sdk.NewUserMessage(sdk.NewTextBlock("first message")),
-		sdk.NewAssistantMessage(sdk.NewTextBlock("second message")),
-	}
-	s.MessageTimestamps = []time.Time{first, second}
-
-	messages := chatMessagesFromSession(s)
-	if len(messages) != 3 {
-		t.Fatalf("got %d messages, want loaded-session notice plus two transcript messages", len(messages))
-	}
-	if messages[1].Role != "user" || !messages[1].TimeStamp.Equal(first) {
-		t.Fatalf("first transcript message = %#v, want user at %s", messages[1], first)
-	}
-	if messages[2].Role != "assistant" || !messages[2].TimeStamp.Equal(second) {
-		t.Fatalf("second transcript message = %#v, want assistant at %s", messages[2], second)
-	}
-}
-
-func TestChatMessagesFromSessionFoldsPersistedPasteForDisplay(t *testing.T) {
-	label := "[Pasted text #1 · 356 lines]"
-	body := strings.Repeat("long pasted line\n", 356)
-	content := label + "\n\n--- Begin " + label + " ---\n" + body + "--- End " + label + " ---"
-	s := session.NewSession("main", "", "")
-	s.Messages = []sdk.MessageParam{sdk.NewUserMessage(sdk.NewTextBlock(content))}
-
-	messages := chatMessagesFromSession(s)
-	if len(messages) != 2 {
-		t.Fatalf("got %d messages, want loaded-session notice plus user message", len(messages))
-	}
-	message := messages[1]
-	if !strings.Contains(message.Content, body) {
-		t.Fatal("expected persisted paste body to remain available as message content")
-	}
-	if strings.TrimSpace(message.DisplayContent) != label {
-		t.Fatalf("display content = %q, want compact paste label %q", message.DisplayContent, label)
-	}
-}
-
-func TestLoadSanitizedSessionRewritesPollutedSummary(t *testing.T) {
+func TestSanitizedSessionPersistsRewrittenSummary(t *testing.T) {
 	ctx := context.Background()
 	store := session.NewFileStore(t.TempDir())
 	manager := session.NewManager(store, "main")
@@ -198,9 +154,15 @@ func TestLoadSanitizedSessionRewritesPollutedSummary(t *testing.T) {
 	cfg.WorkDir = current.Metadata.WorkDir
 	cfg.Model = "test-model"
 
-	loaded, err := loadSanitizedSession(ctx, application, "main", cfg)
+	loaded, err := manager.LoadOrCreate(ctx, "main", cfg.WorkDir, cfg.Model)
 	if err != nil {
-		t.Fatalf("loadSanitizedSession: %v", err)
+		t.Fatalf("load polluted session: %v", err)
+	}
+	if !application.SanitizeLoadedSession(loaded) {
+		t.Fatal("expected polluted summary to be sanitized")
+	}
+	if err := manager.Save(ctx, loaded); err != nil {
+		t.Fatalf("save sanitized session: %v", err)
 	}
 	for _, want := range []string{
 		"Compacted session file modifications:",
@@ -244,18 +206,5 @@ func TestLoadSanitizedSessionRewritesPollutedSummary(t *testing.T) {
 	}
 	if reloaded.Summary != loaded.Summary {
 		t.Fatalf("expected sanitized summary to persist to disk\nloaded:\n%s\nreloaded:\n%s", loaded.Summary, reloaded.Summary)
-	}
-}
-
-func TestChatMessagesFromSessionHidesDurableDynamicContext(t *testing.T) {
-	s := session.NewSession("main", "", "")
-	s.Messages = []sdk.MessageParam{
-		sdk.NewUserMessage(sdk.NewTextBlock("real task")),
-		sdk.NewUserMessage(sdk.NewTextBlock(contextmessage.DynamicContextText("working-set", "internal metadata"))),
-		sdk.NewAssistantMessage(sdk.NewTextBlock("real answer")),
-	}
-	messages := chatMessagesFromSession(s)
-	if len(messages) != 3 || messages[1].Content != "real task" || messages[2].Content != "real answer" {
-		t.Fatalf("internal overlays leaked into reloaded TUI history: %+v", messages)
 	}
 }

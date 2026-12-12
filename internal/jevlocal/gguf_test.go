@@ -38,6 +38,30 @@ func TestScoreConfidence(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestDecodeLogitsChoiceNoulScore(t *testing.T) {
+	plans := []questionPlan{
+		{ID: "c", Type: "choice", Options: []string{"a", "b"}},
+		{ID: "n", Type: "noul", Options: []string{"no", "yes"}},
+		{ID: "s", Type: "score", Options: []string{"low", "mid", "high"}},
+	}
+	// Strong b, strong yes, mid-weighted score.
+	logits := []float32{0, 5, -2, 4, 0, 3, 1}
+	answers, err := DecodeLogits(plans, logits, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answers["c"].Choice != "b" {
+		t.Fatalf("choice = %+v", answers["c"])
+	}
+	if answers["n"].Noul < 0.9 {
+		t.Fatalf("noul = %v", answers["n"].Noul)
+	}
+	if answers["s"].Score < 0.5 || answers["s"].Score > 1.5 {
+		t.Fatalf("score = %v", answers["s"].Score)
+	}
+}
+
 func TestGGUFLive(t *testing.T) {
 	path := os.Getenv("SOLCODE_JEV_GGUF_TEST")
 	if path == "" {

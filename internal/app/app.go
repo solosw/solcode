@@ -234,11 +234,7 @@ func New(cfg config.Config, opts ...Option) (*App, error) {
 	runtime := hook.NewRuntime(cfg.Hooks)
 	permissions := permission.NewServiceWithConfig(cfg.Permissions)
 	permissions.SetMode(cfg.PermissionMode)
-	client := cpanthropic.NewClient(cpanthropic.Options{
-		APIKey:  cfg.APIKey,
-		BaseURL: cfg.BaseURL,
-		Format:  cfg.APIFormat,
-	})
+	client := modelClient(cfg)
 
 	recordFileChange := newFileChangeRecorder(graphStore)
 
@@ -599,8 +595,8 @@ func (a *App) SwitchModel(cfg config.Config) error {
 		}
 	}
 	client := a.Client
-	if cfg.APIKey != previousConfig.APIKey || cfg.BaseURL != previousConfig.BaseURL || cpanthropic.NormalizeFormat(cfg.APIFormat) != a.Client.Format() {
-		client = cpanthropic.NewClient(cpanthropic.Options{APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Format: cfg.APIFormat})
+	if cfg.Provider != previousConfig.Provider || cfg.APIKey != previousConfig.APIKey || cfg.BaseURL != previousConfig.BaseURL || cpanthropic.NormalizeFormat(cfg.APIFormat) != a.Client.Format() {
+		client = modelClient(cfg)
 	}
 	if cfg.Memory.Organizer != a.Config.Memory.Organizer {
 		a.reloadOrganizer(cfg)
@@ -3256,7 +3252,6 @@ func registerBuiltins(registry *tool.Registry, lspManager *lsp.Manager, sandboxP
 		}
 		tools = append(tools, tool.NewImageGenerateTool(api), tool.NewImageEditTool(api))
 	}
-	// The legacy robotgo tool is intentionally never registered here.
 	if lspManager != nil {
 		tools = append(tools, tool.NewLSPTool(lspManager))
 	}

@@ -567,6 +567,8 @@ type ModelConfig struct {
 	discovered          bool
 	remoteContextTokens int64
 	remoteMetadata      *catalogMetadata
+	AudioInput          bool `json:"audio_input,omitempty"`
+	VideoInput          bool `json:"video_input,omitempty"`
 	// Nil uses compatibility defaults; an empty list disables effort selection.
 	SupportedEfforts []string                   `json:"supported_efforts"`
 	Name             string                     `json:"name"`
@@ -2245,17 +2247,6 @@ func (cfg *Config) normalizeORT() {
 	if cfg.ORT.CudaDeviceID < 0 {
 		cfg.ORT.CudaDeviceID = 0
 	}
-}
-
-// ORTLibraryPath returns the shared library path for local ORT sessions.
-// Prefer jev.ort_lib; empty means the caller uses ~/.solcode/lib.
-func (c Config) ORTLibraryPath() string {
-	return strings.TrimSpace(c.Jev.ORTLib)
-}
-
-// ORTGPUEnabled reports whether local ORT sessions should use CUDA EP.
-func (c Config) ORTGPUEnabled() bool {
-	return c.ORT.GPU
 }
 
 // normalizeJev resolves env indirection and bounds the timeout.
