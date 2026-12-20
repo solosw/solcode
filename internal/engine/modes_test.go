@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/solosw/solcode/internal/agent"
@@ -16,7 +17,7 @@ func TestEngineExposesTaskControlAcrossModesAndRoles(t *testing.T) {
 		role            agent.AgentRole
 		bypassSubagents bool
 	}{
-		{"auto", permission.ModeAuto, agent.AgentRoleMain, false},
+		{"bot", permission.ModeBot, agent.AgentRoleMain, false},
 		{"plan", permission.ModePlan, agent.AgentRoleMain, false},
 		{"bypass default", permission.ModeBypass, agent.AgentRoleMain, false},
 		{"bypass enabled", permission.ModeBypass, agent.AgentRoleMain, true},
@@ -50,6 +51,44 @@ func TestEngineExposesTaskControlAcrossModesAndRoles(t *testing.T) {
 				t.Fatalf("Task messaging controls must remain visible; tools = %v", client.tools[0])
 			}
 		})
+	}
+}
+
+func TestBotToolCatalogByRole(t *testing.T) {
+	reg := tool.NewRegistry()
+	registerCoreStubs(reg)
+	reg.Register(tool.ContextTools(nil)...)
+	reg.Register(tool.NewWriteMemoryTool(nil), tool.NewAskParentTool(nil), tool.NewReplyChildTool(nil), tool.NewSubagentTool(nil), &stubTool{name: tool.EventToolName})
+	for _, disableSearch := range []bool{false, true} {
+		client := &prefixCaptureClient{}
+		perms := permission.NewService(permission.ModeBot)
+		eng := NewEngine(Config{Client: client, Tools: reg, Permissions: perms, DisableToolSearch: disableSearch, MaxTurns: 1})
+		for _, role := range []agent.AgentRole{agent.AgentRoleTask, agent.AgentRoleSub, agent.AgentRoleMain, ""} {
+			result := eng.Run(t.Context(), agent.AgentConfig{ID: "test", Role: role, WorkDir: t.TempDir(), Prompt: "office documents mcp__office__cli"})
+			if result.Error != "" {
+				t.Fatal(result.Error)
+			}
+			got := client.tools[len(client.tools)-1]
+			if role == "" || role == agent.AgentRoleMain {
+				want := []string{"Task", "ReplyChild", "AskUser", "TodoWrite", "acp_status", "compress", "decompress", "search_context", "WriteMemory"}
+				slices.Sort(want)
+				slices.Sort(got)
+				if !slices.Equal(got, want) {
+					t.Fatalf("Bot main tools = %v, want %v", got, want)
+				}
+				continue
+			}
+			for _, name := range []string{"AskUser", "ModeSwitch", "Event", "ReplyChild", "Subagent"} {
+				if slices.Contains(got, name) {
+					t.Fatalf("%s leaked to %s: %v", name, role, got)
+				}
+			}
+			for _, name := range []string{"BatchTool", "AskParent", "Task"} {
+				if !slices.Contains(got, name) {
+					t.Fatalf("%s missing from %s: %v", name, role, got)
+				}
+			}
+		}
 	}
 }
 

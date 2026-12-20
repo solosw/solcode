@@ -455,7 +455,7 @@ func (p *sessionJSON) decode(file *os.File) (*Session, error) {
 		}
 		archive := contextcompression.NewDiskArchive(file)
 		for i, r := range p.ranges {
-			saved.Compression.Sources[i] = archive.Entry(saved.Compression.Sources[i].Ref, r.start, r.size)
+			saved.Compression.Sources[i] = archive.SnapshotEntry(saved.Compression.Sources[i].Ref, r.start, r.size)
 		}
 	}
 	return &saved, nil

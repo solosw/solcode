@@ -283,7 +283,7 @@ func runDetached(ctx context.Context, s *trigger.Scheduler, cfg config.Config, m
 	cfg.Session.DefaultSession = t.SessionID
 	// No client can answer permission requests or confirm a mode escalation.
 	plan := cfg.PermissionMode == permission.ModePlan || cfg.Permissions.Mode == permission.ModePlan || permission.Mode(t.Mode) == permission.ModePlan
-	cfg.PermissionMode = permission.ModeAuto
+	cfg.PermissionMode = permission.ModeConfirm
 	if plan {
 		cfg.PermissionMode = permission.ModePlan
 	}

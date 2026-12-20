@@ -149,7 +149,7 @@ func (c *Coordinator) start(ctx context.Context, cfg AgentConfig, resume bool) (
 		if cfg.WorkspaceMode == "" {
 			cfg.WorkspaceMode = WorkspaceShared
 		}
-		if cfg.SwarmID != "" {
+		if cfg.WorkspaceMode != WorkspaceShared {
 			info, statErr := os.Stat(cfg.WorkDir)
 			if statErr != nil {
 				return "", fmt.Errorf("restore agent workspace: %w", statErr)

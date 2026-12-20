@@ -25,7 +25,7 @@ func assertCanonicalUltraState(t *testing.T, state *SessionModeState) {
 		}
 		seen[mode.ID] = true
 	}
-	if !seen["ultra"] || len(seen) != len(permission.AvailableModes()) {
+	if !seen["bot"] || seen["auto"] || !seen["ultra"] || len(seen) != len(permission.AvailableModes()) {
 		t.Fatalf("available modes = %v", seen)
 	}
 }
@@ -68,6 +68,9 @@ func TestACPSetModeAcceptsUltraAliasesAndRejectsInvalidModes(t *testing.T) {
 	}
 	for _, mode := range []string{"ultra", "ultrl", " ULTRA "} {
 		mustCall(t, client, MethodSessionSetMode, map[string]any{"sessionId": created.SessionID, "modeId": "auto"})
+		if got := client.server.getSession(created.SessionID).application.Permissions.Mode(); got != permission.ModeBot {
+			t.Fatalf("legacy auto selected %q, want bot", got)
+		}
 		before := len(client.snapshot())
 		mustCall(t, client, MethodSessionSetMode, map[string]any{"sessionId": created.SessionID, "modeId": mode})
 		waitFor(t, func() bool {

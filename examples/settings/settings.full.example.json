@@ -11,7 +11,7 @@
   "thinking": true,
   "thinking_text": false,
   "effort": "medium",
-  "permission_mode": "auto",
+  "permission_mode": "bot",
   "permissions": {
     "bypass_subagents": false
   },

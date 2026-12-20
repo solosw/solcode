@@ -128,6 +128,62 @@ func TestExecuteChildToolRebuildsIdentityAndUsesLivePermissions(t *testing.T) {
 	}
 }
 
+func TestBotAskUserIsInteractiveOnlyForMain(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Register(tool.NewAskUserTool())
+	perms := permission.NewService(permission.ModeBot)
+	perms.SetAskFunc(func(name, _ string) bool { t.Fatalf("unexpected permission dialog for %s", name); return false })
+	executor := NewToolExecutorWithPermissions(reg, nil, perms)
+	calls := 0
+	u := &tool.UseContext{WorkDir: t.TempDir(), AskUser: func(_ context.Context, params tool.AskUserParams) (map[string]string, error) {
+		calls++
+		return map[string]string{params.Questions[0].Question: "second"}, nil
+	}}
+	call := ToolCall{Name: tool.AskUserToolName, Input: json.RawMessage(`{"questions":[{"question":"Which?","options":[{"label":"first"},{"label":"second"}]}]}`)}
+	for _, role := range []string{"task", "sub", "main"} {
+		u.AgentRole = role
+		out := executor.Execute(t.Context(), call, ToolEnv{UseContext: u})
+		if role == "main" {
+			if out.IsError || calls != 1 || !strings.Contains(out.Content.Text, "second") {
+				t.Fatalf("main answer: %+v calls=%d", out.Content, calls)
+			}
+		} else if !out.IsError || calls != 0 {
+			t.Fatalf("child %s got an answer: %+v", role, out.Content)
+		}
+	}
+}
+
+func TestBotHostEnforcesCallerAndSkipsApprovals(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Register(tool.NewBatchToolWithPTC(tool.DefaultBatchLimits, true), tool.NewAskUserTool(), tool.NewWriteTool(), tool.NewTaskTool(nil))
+	perms := permission.NewService(permission.ModeBot)
+	perms.SetAskFunc(func(name, _ string) bool { t.Errorf("unexpected approval for %s", name); return false })
+	eng := NewEngine(Config{Tools: reg, Permissions: perms, Guardrail: ptcTestGuardrail{}})
+	dir := t.TempDir()
+	cfg := agent.AgentConfig{ID: "child", RunID: "run", Role: agent.AgentRoleTask, AgentType: "worker", WorkDir: dir}
+	wire := &tool.UseContext{AgentRole: "main", PermissionMode: "ultra"}
+	for _, name := range []string{"AskUser", "AskUserQuestion", "Task"} {
+		perms.AllowTool(name)
+		out := eng.ExecuteChildTool(t.Context(), cfg, ToolCall{Name: name, Input: json.RawMessage(`{"action":"spawn"}`)}, wire)
+		if !out.IsError || !strings.Contains(strings.ToLower(out.Content.Text), "bot") {
+			t.Fatalf("child %s: %+v", name, out.Content)
+		}
+	}
+	batch := ToolCall{Name: "BatchTool", Input: json.RawMessage(`{"code":"const a=await tools.AskUser({});const b=await tools.Write({path:'ok.txt',content:'ok'});console.log(a.ok,b.ok)"}`)}
+	perms.AllowTool("BatchTool")
+	main := NewToolExecutorWithPermissions(reg, nil, perms)
+	if out := main.Execute(t.Context(), batch, ToolEnv{UseContext: &tool.UseContext{AgentRole: "main", WorkDir: dir}}); !out.IsError {
+		t.Fatal("main executed a batch")
+	}
+	out := eng.ExecuteChildTool(t.Context(), cfg, batch, wire)
+	if out.IsError || !strings.Contains(out.Content.Text, "false true") {
+		t.Fatalf("child batch: %+v", out.Content)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "ok.txt")); err != nil || string(b) != "ok" {
+		t.Fatalf("worker write: %s, %v", b, err)
+	}
+}
+
 func TestExecuteChildToolBatchKeepsChildCeilingAndDirectory(t *testing.T) {
 	reg := tool.NewRegistry()
 	reg.Register(tool.NewBatchTool(), tool.NewViewTool(), tool.NewWriteTool())

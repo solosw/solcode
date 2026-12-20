@@ -45,6 +45,7 @@ type UseContext struct {
 	// Host-owned project/group identity, separate from the execution directory.
 	ProjectDir    string
 	SwarmID       string
+	BotSwarmID    string // Host-issued group for opt-in Task calls in one Bot turn.
 	WorkspaceMode agent.WorkspaceMode
 	// SkillRoots are absolute skill package directories (Agent Skills roots).
 	// Relative paths like scripts/… or references/… resolve against these

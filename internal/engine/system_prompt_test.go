@@ -7,6 +7,15 @@ import (
 	"github.com/solosw/solcode/internal/permission"
 )
 
+func TestDefaultProjectFileGuidance(t *testing.T) {
+	prompt := (ContextBuilder{}).systemPrompt("/workspace")
+	for _, want := range []string{"Agents.md", "project conventions", "Memory.md", "important project history"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("missing project guidance %q", want)
+		}
+	}
+}
+
 func TestEventSystemPrompt(t *testing.T) {
 	for _, b := range []ContextBuilder{{}, {SystemPromptAppend: "Extra"}, {SystemPromptOverride: "Custom", DisableToolSearch: true}} {
 		got := b.systemPrompt("/workspace")

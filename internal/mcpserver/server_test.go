@@ -323,8 +323,8 @@ func realFactory(t *testing.T) Factory {
 	cfg.ComputerUse.Enabled = false
 	disabled := false
 	cfg.CodeGraph.Enabled = &disabled
-	cfg.PermissionMode = permission.ModeAuto
-	cfg.Permissions.Mode = permission.ModeAuto
+	cfg.PermissionMode = permission.ModeBot
+	cfg.Permissions.Mode = permission.ModeBot
 	return func(context.Context) (Backend, error) { return app.NewExternalToolSession(cfg) }
 }
 

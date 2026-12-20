@@ -1,6 +1,8 @@
 package singleton
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"io"
 	"net"
@@ -83,6 +85,22 @@ func TestServeDialMultipleClientsAndStop(t *testing.T) {
 	wg.Wait()
 	deadline, stop := context.WithTimeout(context.Background(), time.Second)
 	defer stop()
+	var profile bytes.Buffer
+	if err := HeapProfile(t.Context(), path, &profile); err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(&profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := io.Copy(io.Discard, gz); err != nil || n == 0 {
+		t.Fatalf("invalid profile %d %v", n, err)
+	}
+	gz.Close()
+	stats, err := Memory(deadline, path)
+	if err != nil || stats.PID != os.Getpid() || stats.Managed < stats.HeapAlloc || stats.HeapAlloc == 0 || stats.Goroutines < 1 || stats.Limit <= 0 {
+		t.Fatalf("memory: %+v %v", stats, err)
+	}
 	if !Status(deadline, path) {
 		t.Fatal("expected server status")
 	}

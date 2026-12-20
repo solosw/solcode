@@ -7,7 +7,7 @@
   "thinking": true,
   "thinking_text": true,
   "effort": "high",
-  "permission_mode": "auto",
+  "permission_mode": "bot",
   "providers": [
     {
       "name": "anthropic",

@@ -585,7 +585,7 @@ func TestBackgroundYieldDoesNotBypassOrBackgroundPermissionDialog(t *testing.T) 
 			var once sync.Once
 			release := func() { once.Do(func() { close(approvalRelease) }) }
 			defer release()
-			permissions := permission.NewService(permission.ModeAuto)
+			permissions := permission.NewService(permission.ModeConfirm)
 			permissions.SetAskFunc(func(string, string) bool {
 				close(approvalStarted)
 				<-approvalRelease

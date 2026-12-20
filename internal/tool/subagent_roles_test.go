@@ -16,6 +16,14 @@ func TestTaskRoleInstancesResumeAndPermissionCeiling(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	runner := &reusableRunner{}
 	storeDir, workDir := t.TempDir(), t.TempDir()
+	// Exercise a configured ceiling independently of the runtime read-only check.
+	roles := filepath.Join(workDir, ".solcode", "roles")
+	if err := os.MkdirAll(roles, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roles, "explorer.toml"), []byte("allowed_tools = ['View', 'Grep']\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	c := agent.NewCoordinator(runner, agentsession.NewFileStore(storeDir))
 	task := tool.NewTaskTool(c)
 	uctx := &tool.UseContext{WorkDir: workDir, AgentID: "main", SessionID: "session", PermissionMode: "bypass", AllowedTools: []string{"View", "Write"}}

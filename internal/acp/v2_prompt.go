@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
@@ -118,7 +119,9 @@ func (s *Server) prepareV2Prompt(ctx context.Context, msg jsonrpcMessage) (func(
 	// and prompts cancelled before the engine can save its first checkpoint.
 	sess.mu.Lock()
 	recordIndex := len(sess.v2Prompts)
-	err = sess.saveV2PromptsLocked(append(sess.v2Prompts, record))
+	if err = sess.restorePromptBodiesLocked(); err == nil {
+		err = sess.saveV2PromptsLocked(append(sess.v2Prompts, record))
+	}
 	sess.mu.Unlock()
 	if err != nil {
 		sess.endPrompt()
@@ -139,6 +142,59 @@ func (s *Server) prepareV2Prompt(ctx context.Context, msg jsonrpcMessage) (func(
 		s.emitV2State(sess.id, "running", "", nil)
 		return s.runSessionPrompt(runCtx, msg, sess, prompt, inline)
 	}, nil
+}
+
+func (sess *acpSession) stopPromptCacheTimerLocked() {
+	if sess.promptCacheTimer != nil {
+		sess.promptCacheTimer.Stop()
+		sess.promptCacheTimer = nil
+	}
+}
+
+func (sess *acpSession) schedulePromptReleaseLocked() {
+	if sess.closing || sess.prompting || sess.promptBodiesReleased || len(sess.v2Prompts) == 0 || sess.application == nil || sess.application.Sessions == nil {
+		return
+	}
+	sess.stopPromptCacheTimerLocked()
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Minute, func() {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		// Stop can race a callback already waiting for the session lock.
+		if sess.promptCacheTimer != timer {
+			return
+		}
+		sess.promptCacheTimer = nil
+		for i := range sess.v2Prompts {
+			sess.v2Prompts[i].Content = nil
+		}
+		sess.promptBodiesReleased = true
+	})
+	sess.promptCacheTimer = timer
+}
+
+// Keep the idempotency index available even while idle. Never rewrite a
+// missing or mismatched history with just the newest prompt.
+func (sess *acpSession) restorePromptBodiesLocked() error {
+	if !sess.promptBodiesReleased {
+		return nil
+	}
+	records, err := readV2Prompts(sess.cfg.Session.Dir, sess.id)
+	if err != nil {
+		return err
+	}
+	if len(records) != len(sess.v2Prompts) {
+		return fmt.Errorf("ACP prompt history length changed while idle")
+	}
+	for i, r := range records {
+		old := sess.v2Prompts[i]
+		if r.MessageID != old.MessageID || r.Key != old.Key || r.Fingerprint != old.Fingerprint || r.TranscriptIndex != old.TranscriptIndex || len(r.Content) == 0 {
+			return fmt.Errorf("ACP prompt history changed at record %d while idle", i)
+		}
+	}
+	sess.v2Prompts = records
+	sess.promptBodiesReleased = false
+	return nil
 }
 
 func (sess *acpSession) saveV2PromptsLocked(records []v2PromptRecord) error {

@@ -414,6 +414,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 		WithGuardrail(e.config.Guardrail).
 		WithAllowedTools(cfg.AllowedTools).
 		withParentExecutor(e.config.ParentToolExecutor)
+	executor.readOnly = cfg.ReadOnlyRole()
 	builder := ContextBuilder{
 		SystemPrompt:         e.config.SystemPrompt,
 		SystemPromptOverride: e.config.SystemPromptOverride,
@@ -463,6 +464,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 	activeSkillRoot := ""
 	isMain := cfg.Role == "" || cfg.Role == agent.AgentRoleMain
 	isTask := cfg.Role == agent.AgentRoleTask
+	var botSwarmID string
 	background := newBackgroundTools(isMain && e.config.BackgroundTasksEnabled, e.config.BackgroundYieldAfter)
 	var agentEvents tool.AgentEventSource
 	parentScope := &tool.UseContext{SessionID: nonEmpty(runReq.SessionID, string(cfg.ID)), AgentID: string(cfg.ID), WorkDir: cfg.ProjectWorkDir(), ProjectDir: cfg.ProjectWorkDir(), SwarmID: cfg.SwarmID, WorkspaceMode: cfg.WorkspaceMode}
@@ -659,14 +661,20 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 		// With search enabled send core + sticky + live matches; otherwise send
 		// the full model-visible catalog. The executor always has the registry.
 		//
-		// AllowedTools is an EXECUTOR permission, not a schema filter. The
-		// tools list on the wire always starts from the shared core prefix so
-		// main and sub/task agents keep a common tools+system cache key.
-		// Runtime denials for disallowed tools happen in ToolExecutor.
+		// AllowedTools is executor-only. Bot also narrows the model's catalog
+		// by role before search, sticky tools or routing can select anything.
 		// Only expose BatchTool for routine coding operations. Atomic tools
 		// remain registered so batch children still pass the real executor.
+		mode := e.config.Permissions.Mode()
+		botMain := isMain && mode == permission.ModeBot
+		if botMain && botSwarmID == "" {
+			botSwarmID = agent.NewID("swarm")
+		}
 		visibleTools := make([]tool.Tool, 0, len(allTools))
 		for _, candidate := range allTools {
+			if mode == permission.ModeBot && !permission.BotToolVisible(candidate.Name(), !isMain) {
+				continue
+			}
 			if tool.BatchWrapped(candidate.Name()) {
 				continue
 			}
@@ -711,16 +719,17 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 		// prefix. Plan mode (and future mode overlays) are materialized as
 		// changed context messages via ModeInstructions.
 		builder.ModeInstructions = ""
-		if e.config.Permissions != nil && e.config.Permissions.Mode() == permission.ModePlan {
+		if mode == permission.ModePlan {
 			builder.ModeInstructions = planModeSystemPrompt()
 			builder.PlanMode = true
 		} else {
 			builder.PlanMode = false
-			mode := permission.ModeDefault
-			if e.config.Permissions != nil {
-				mode = e.config.Permissions.Mode()
+			builder.ModeInstructions = fmt.Sprintf("Current permission mode: %s. Plan mode is inactive. Earlier mode instructions are superseded. Tool execution remains subject to runtime permissions.", mode)
+			if botMain {
+				builder.ModeInstructions += " You are the Bot coordinator. Delegate all work including reads, edits, integration and verification through Task. Use Task, ReplyChild and AskUser for coordination. Manage progress, context and memory with TodoWrite, acp_status, compress, decompress, search_context and WriteMemory when available. Choose swarm and workspace per task. Use a shared worker to integrate private results. Task operations need no permission confirmation. Resolve child questions with ReplyChild and ask the user via AskUser only for missing decisions. Wait for actual results before reporting completion."
+			} else if mode == permission.ModeBot {
+				builder.ModeInstructions += " You are a Bot child. Execute the assigned work directly. Use AskParent for questions. Task is for sending messages and reading your mailbox only. The main agent handles user interaction and delegation."
 			}
-			builder.ModeInstructions = fmt.Sprintf("Current permission mode: %s. Plan mode is inactive; earlier plan-mode instructions are superseded. Tool execution remains subject to runtime permissions.", mode)
 		}
 		// Skill routing: keep the FULL catalog in the stable system prompt so
 		// main and sub/task agents share the same skills section (prompt-cache
@@ -1010,7 +1019,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 			// A Bash result already ready during this reply is saved to history.
 			// Only a completion received while waiting should wake an idle reply.
 			mode := e.config.Permissions.Mode()
-			skipBashWake := mode == permission.ModeBypass || mode == permission.ModeUltra
+			skipBashWake := mode == permission.ModeBot || mode == permission.ModeBypass || mode == permission.ModeUltra
 			messageCount := 0
 			if turnLimit <= 0 || turn+1 < turnLimit {
 				var messageErr error
@@ -1064,10 +1073,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 			}
 			emitProgress("tool_start", use.ID, use.Name, string(input), "", false)
 			callSkillRoots := orderedSkillRoots(activeSkillRoot, e.config.SkillRoots)
-			currentMode := permission.ModeAuto
-			if e.config.Permissions != nil {
-				currentMode = e.config.Permissions.Mode()
-			}
+			currentMode := e.config.Permissions.Mode()
 			toolEnv := ToolEnv{
 				UseContext: &tool.UseContext{
 					SessionID:         nonEmpty(runReq.SessionID, string(cfg.ID)),
@@ -1077,6 +1083,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 					WorkDir:           cfg.WorkDir,
 					ProjectDir:        cfg.ProjectWorkDir(),
 					SwarmID:           cfg.SwarmID,
+					BotSwarmID:        botSwarmID,
 					WorkspaceMode:     cfg.WorkspaceMode,
 					SkillRoots:        callSkillRoots,
 					AgentID:           string(cfg.ID),

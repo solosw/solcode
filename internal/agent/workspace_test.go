@@ -75,6 +75,92 @@ func TestOrdinaryTaskSharesDirtyGitProject(t *testing.T) {
 	}
 }
 
+func TestStandalonePrivateWorkspaceIdentityAndResume(t *testing.T) {
+	for _, mode := range []WorkspaceMode{WorkspaceEmpty, WorkspaceWorktree} {
+		t.Run(string(mode), func(t *testing.T) {
+			project := t.TempDir()
+			if mode == WorkspaceWorktree {
+				project = workspaceRepo(t)
+			}
+			prepare := NewLocalWorkspacePreparer(t.TempDir())
+			var previous AgentConfig
+			// Independent coordinators may reuse an ID after the original run.
+			for range 2 {
+				c := NewCoordinator(workspaceRunner{})
+				c.SetWorkspacePreparer(prepare)
+				t.Cleanup(c.Close)
+				cfg := AgentConfig{ID: "worker", WorkDir: project, WorkspaceMode: mode, AllowedTools: []string{"View"}}
+				if _, err := c.Spawn(t.Context(), cfg); err != nil {
+					t.Fatal(err)
+				}
+				r := workspaceRecord(t, c, cfg.ID, project)
+				got := r.Config
+				if got.SwarmID != "" || got.WorkspaceMode != mode || got.ProjectWorkDir() != project || got.WorkDir == project || got.WorkDir == previous.WorkDir || r.Status.WorkDir != got.WorkDir {
+					t.Fatalf("wrong standalone workspace: %+v", got)
+				}
+				if _, err := c.Get(t.Context(), cfg.ID, Scope{WorkDir: got.WorkDir}); err == nil {
+					t.Fatal("private directory granted project access")
+				}
+				if mode == WorkspaceWorktree {
+					branch, err := workspaceGit(t.Context(), got.WorkDir, "branch", "--show-current")
+					if err != nil || strings.TrimSpace(branch) != got.WorkspaceBranch || got.WorkspaceBranch == previous.WorkspaceBranch || got.WorkspaceBaseCommit == "" {
+						t.Fatalf("worktree branch=%q config=%+v err=%v", branch, got, err)
+					}
+				} else if files, err := os.ReadDir(got.WorkDir); err != nil || len(files) != 0 {
+					t.Fatalf("not an empty directory: %v %v", files, err)
+				}
+				cfg.SwarmID, cfg.WorkspaceMode = "different", WorkspaceShared
+				cfg.AllowedTools = []string{"View", "Write"}
+				if _, err := c.Resume(t.Context(), cfg); err != nil {
+					t.Fatal(err)
+				}
+				resumed := workspaceRecord(t, c, cfg.ID, project).Config
+				if resumed.WorkDir != got.WorkDir || resumed.WorkspaceMode != mode || resumed.SwarmID != "" || resumed.WorkspaceBranch != got.WorkspaceBranch || resumed.WorkspaceBaseCommit != got.WorkspaceBaseCommit || len(resumed.AllowedTools) != 1 || resumed.AllowedTools[0] != "View" {
+					t.Fatalf("resume changed workspace or permissions: %+v", resumed)
+				}
+				previous = got
+			}
+		})
+	}
+}
+
+func TestWorkspacePolicyIndependentOfSwarm(t *testing.T) {
+	project := t.TempDir()
+	group, err := NewSwarmContext(t.Context(), project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := workspaceCoordinator(t)
+	cfg := AgentConfig{ID: "shared", ProjectDir: project, WorkDir: t.TempDir(), WorkspaceMode: WorkspaceShared}
+	if _, err := c.Spawn(WithSwarm(t.Context(), group), cfg); err != nil {
+		t.Fatal(err)
+	}
+	r := workspaceRecord(t, c, cfg.ID, project)
+	if r.Config.WorkDir != project || r.Config.WorkspaceMode != WorkspaceShared || r.Config.SwarmID != group.ID {
+		t.Fatalf("explicit shared workspace did not retain group: %+v", r.Config)
+	}
+	if _, err := c.Spawn(t.Context(), AgentConfig{ID: "bad", WorkDir: project, WorkspaceMode: "../untrusted"}); err == nil {
+		t.Fatal("arbitrary workspace path accepted")
+	}
+	if _, err := c.Spawn(t.Context(), AgentConfig{ID: "private", WorkDir: project, WorkspaceMode: WorkspaceEmpty}); err != nil {
+		t.Fatal(err)
+	}
+	private := workspaceRecord(t, c, "private", project).Config
+	if _, err := c.Spawn(WithSwarm(t.Context(), group), AgentConfig{ID: "nested", ParentID: private.ID, WorkDir: private.WorkDir, WorkspaceMode: WorkspaceShared}); err != nil {
+		t.Fatal(err)
+	}
+	nested := workspaceRecord(t, c, "nested", project).Config
+	if nested.SwarmID != "" || nested.WorkspaceMode != WorkspaceEmpty || nested.WorkDir == private.WorkDir || nested.ProjectWorkDir() != project {
+		t.Fatalf("nested agent escaped inherited policy: %+v", nested)
+	}
+	if err := os.Remove(private.WorkDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Resume(t.Context(), AgentConfig{ID: private.ID, WorkDir: project}); err == nil || !strings.Contains(err.Error(), "restore agent workspace") {
+		t.Fatalf("standalone missing workspace was not rejected: %v", err)
+	}
+}
+
 func TestSwarmPlainDirectoryIsolationResumeAndScope(t *testing.T) {
 	project := t.TempDir()
 	if err := os.WriteFile(filepath.Join(project, "reference.txt"), []byte("source"), 0600); err != nil {

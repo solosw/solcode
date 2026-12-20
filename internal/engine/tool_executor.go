@@ -147,6 +147,7 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 	if err := ctx.Err(); err != nil {
 		return ToolResult{Content: tool.ErrorResult(err.Error()), IsError: true}
 	}
+	child := x.parentExecutor != nil || env.UseContext != nil && (env.UseContext.AgentRole == "task" || env.UseContext.AgentRole == "sub")
 	if call.Name == tool.EventToolName && (x.parentExecutor != nil || env.UseContext == nil || (env.UseContext.AgentRole != "" && env.UseContext.AgentRole != "main")) {
 		return ToolResult{Content: tool.ErrorResult("Event requires a main session"), IsError: true}
 	}
@@ -159,6 +160,10 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 		return ToolResult{Content: content, IsError: true}
 	}
 
+	// Check canonical names (including aliases) before any local hook runs.
+	if x.permissions.Mode() == permission.ModeBot && !permission.BotToolVisible(selected.Name(), child) {
+		return ToolResult{Content: tool.ErrorResult(fmt.Sprintf("%s is unavailable to this agent in bot mode", selected.Name())), IsError: true}
+	}
 	input := call.Input
 	if x.readOnly && selected.Name() != tool.BatchToolName && !childCoordinationTool(selected.Name(), input) && !selected.IsReadOnly(input) {
 		return ToolResult{Content: tool.ErrorResult("this agent role permits only read-only tools"), IsError: true}
@@ -187,7 +192,7 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 		return ToolResult{Content: tool.ErrorResult("this agent role permits only read-only tools"), IsError: true}
 	}
 	if x.permissions != nil {
-		decision := x.permissions.Check(selected, input)
+		decision := x.permissions.CheckForAgent(selected, input, child)
 		if !decision.Allowed {
 			content := tool.ErrorResult(decision.Reason)
 			return ToolResult{Content: content, IsError: true}
@@ -212,7 +217,7 @@ func (x *ToolExecutor) Execute(ctx context.Context, call ToolCall, env ToolEnv) 
 
 	// Advisory safety net. It runs only after permissions allowed the call, and
 	// it can only withhold the call, never approve one permissions rejected.
-	if x.guardrail != nil {
+	if x.guardrail != nil && x.permissions.Mode() != permission.ModeBot {
 		if message := x.guardrail.CheckToolCall(ctx, call.Name, input); message != "" {
 			return ToolResult{Content: tool.ErrorResult(message), IsError: true}
 		}

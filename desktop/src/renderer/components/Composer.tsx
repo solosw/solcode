@@ -137,7 +137,7 @@ export function Composer({ snapshot, onPrompt, onCancel, onPickDirectory, onConf
           {snapshot.usage !== undefined ? (
             <span className="ml-1 flex items-center gap-1 text-[11px] text-muted-foreground/70">
               <Zap className="size-3" />
-              {snapshot.currentModeId ?? 'auto'}
+              {snapshot.currentModeId ?? 'bot'}
             </span>
           ) : null}
 

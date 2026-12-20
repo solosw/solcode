@@ -34,8 +34,8 @@ func TestLoadEmptyConfigDefaults(t *testing.T) {
 	if cfg.Effort != "high" {
 		t.Fatalf("expected default effort high, got %q", cfg.Effort)
 	}
-	if cfg.PermissionMode != permission.ModeAuto {
-		t.Fatalf("expected default permission mode auto, got %q", cfg.PermissionMode)
+	if cfg.PermissionMode != permission.ModeBot {
+		t.Fatalf("expected default permission mode bot, got %q", cfg.PermissionMode)
 	}
 	if cfg.TUI.Theme != "dark" {
 		t.Fatalf("expected default TUI theme dark, got %q", cfg.TUI.Theme)
@@ -662,7 +662,7 @@ func TestLoadSolcodeLayeredConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load layered config = %v", err)
 	}
-	if cfg.PermissionMode != permission.ModeAuto {
+	if cfg.PermissionMode != permission.ModeBot {
 		t.Fatalf("PermissionMode = %q", cfg.PermissionMode)
 	}
 	if len(cfg.Permissions.Allow) != 2 || cfg.Permissions.Allow[0] != "Read" || cfg.Permissions.Allow[1] != "View" {
@@ -716,7 +716,7 @@ func TestLoadExplicitPermissionsConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(%q) = %v", path, err)
 	}
-	if cfg.PermissionMode != permission.ModeAuto {
+	if cfg.PermissionMode != permission.ModeBot {
 		t.Fatalf("expected permissions.mode to win, got %q", cfg.PermissionMode)
 	}
 	if len(cfg.Permissions.Allow) != 2 {

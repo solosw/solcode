@@ -5,14 +5,56 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	appcore "github.com/solosw/solcode/internal/app"
 	"github.com/solosw/solcode/internal/config"
 	"github.com/solosw/solcode/internal/session"
 )
+
+func TestServerMemoryLimit(t *testing.T) {
+	previous := debug.SetMemoryLimit(768 << 20)
+	defer debug.SetMemoryLimit(previous)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	t.Setenv("GOMEMLIMIT", "768MiB")
+	startServerMemoryManagement(ctx)
+	if got := debug.SetMemoryLimit(-1); got != 768<<20 {
+		t.Fatalf("overrode explicit limit: %d", got)
+	}
+	t.Setenv("GOMEMLIMIT", "")
+	startServerMemoryManagement(ctx)
+	if got := debug.SetMemoryLimit(-1); got != 512<<20 {
+		t.Fatalf("default limit: %d", got)
+	}
+}
+
+func TestPeriodicGC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go periodicGC(ctx)
+		synctest.Wait()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		before := stats.NumForcedGC
+		for i := uint32(1); i <= 2; i++ {
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			runtime.ReadMemStats(&stats)
+			if stats.NumForcedGC < before+i {
+				t.Fatal("missing scheduled GC")
+			}
+		}
+		cancel()
+		synctest.Wait()
+	})
+}
 
 func TestNewAppWithSessionFallbackCreatesFreshSession(t *testing.T) {
 	cfg := config.Default()

@@ -19,11 +19,13 @@ import (
 )
 
 type FileStore struct {
-	dir          string
-	sessions     *session.FileStore
-	forks        *session.FileStore
-	forkMessages *session.FileStore
-	mailbox      *session.FileStore
+	dir            string
+	sessions       *session.FileStore
+	forks          *session.FileStore
+	forkMessages   *session.FileStore
+	mailbox        *session.FileStore
+	indexMu        sync.Mutex
+	emptyMailboxes map[string]os.FileInfo
 }
 
 func NewFileStore(sessionDir string) *FileStore {
@@ -80,7 +82,16 @@ func (s *FileStore) Save(ctx context.Context, r *agent.Record) error {
 	for _, run := range r.Runs {
 		saved.Metadata.Usage.Add(run.Usage.InputTokens, run.Usage.OutputTokens, run.Usage.CacheCreationInputTokens, run.Usage.CacheReadInputTokens)
 	}
-	return s.sessions.Save(ctx, saved)
+	if err := s.sessions.Save(ctx, saved); err != nil {
+		return err
+	}
+	// The writer lock covers both the committed snapshot and its projection.
+	cfg := r.Config
+	name := string(cfg.ID) + ".json"
+	if info, err := os.Stat(filepath.Join(s.dir, name)); err == nil {
+		s.writeMailboxIndex(name, info, parentMailbox{Config: agent.AgentConfig{ID: cfg.ID, ParentID: cfg.ParentID, ParentSessionID: cfg.ParentSessionID, WorkDir: cfg.WorkDir, ProjectDir: cfg.ProjectDir, SwarmID: cfg.SwarmID, WorkspaceMode: cfg.WorkspaceMode}, Status: r.Status, ParentRequests: r.ParentRequests, Archived: r.Archived})
+	}
+	return nil
 }
 
 func (s *FileStore) List(ctx context.Context) ([]*agent.Record, error) {
@@ -108,9 +119,49 @@ func (s *FileStore) List(ctx context.Context) ([]*agent.Record, error) {
 	return records, nil
 }
 
-// ListParentMailboxes reads only RPC metadata. Decoding the full session here
-// would materialize every archived SDK message at each model-loop boundary.
+// ListParentMailboxes returns fresh records because refreshState mutates them.
 func (s *FileStore) ListParentMailboxes(ctx context.Context) ([]*agent.Record, error) {
+	return s.parentMailboxes(ctx, false)
+}
+
+// ListPendingMailboxes skips unchanged files with no unanswered requests.
+func (s *FileStore) ListPendingMailboxes(ctx context.Context) ([]*agent.Record, error) {
+	return s.parentMailboxes(ctx, true)
+}
+
+type parentMailbox struct {
+	Config         agent.AgentConfig
+	Status         agent.AgentStatus
+	ParentRequests []agent.ParentRequest `json:"parent_requests"`
+	Archived       bool
+}
+
+// The session is authoritative. An interrupted update or a legacy writer leaves
+// a cache miss, never a requirement to replay a task or repair the session.
+type mailboxIndex struct {
+	Size     int64
+	Modified int64
+	Inode    uint64
+	Mailbox  parentMailbox
+}
+
+func (s *FileStore) writeMailboxIndex(name string, info os.FileInfo, box parentMailbox) {
+	dir := filepath.Join(s.dir, "parent-index-v1")
+	if os.MkdirAll(dir, 0700) != nil {
+		return
+	}
+	f, err := os.CreateTemp(dir, ".index-*")
+	if err != nil {
+		return
+	}
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(mailboxIndex{Size: info.Size(), Modified: info.ModTime().UnixNano(), Inode: mailboxInode(info), Mailbox: box})
+	if closeErr := f.Close(); err == nil && closeErr == nil {
+		_ = os.Rename(f.Name(), filepath.Join(dir, name))
+	}
+}
+
+func (s *FileStore) parentMailboxes(ctx context.Context, pending bool) ([]*agent.Record, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -122,45 +173,93 @@ func (s *FileStore) ListParentMailboxes(ctx context.Context) ([]*agent.Record, e
 		return nil, err
 	}
 	var records []*agent.Record
-	parser := mailboxJSON{ctx: ctx}
+	var parser *mailboxJSON
+	var empty, previous map[string]os.FileInfo
+	if pending {
+		s.indexMu.Lock()
+		previous = s.emptyMailboxes
+		s.indexMu.Unlock()
+		empty = make(map[string]os.FileInfo, len(entries))
+	}
 	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+		name := entry.Name()
+		if entry.IsDir() || filepath.Ext(name) != ".json" {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		id := agent.AgentID(strings.TrimSuffix(entry.Name(), ".json"))
+		id := agent.AgentID(strings.TrimSuffix(name, ".json"))
 		if !agent.ValidID(string(id)) {
 			return nil, fmt.Errorf("invalid agent id")
 		}
-		file, err := os.Open(filepath.Join(s.dir, entry.Name()))
+		info, err := entry.Info()
 		if err != nil {
 			return nil, err
 		}
-		var saved struct {
-			Subagent struct {
-				Config         agent.AgentConfig
-				Status         agent.AgentStatus
-				ParentRequests []agent.ParentRequest `json:"parent_requests"`
-				Archived       bool
-			} `json:"subagent"`
+		if pending {
+			prev := previous[name]
+			if prev != nil && os.SameFile(prev, info) && prev.Size() == info.Size() && prev.ModTime() == info.ModTime() {
+				empty[name] = prev
+				continue
+			}
 		}
-		parser.r, parser.pos, parser.end, parser.offset, parser.readErr = file, 0, 0, 0, nil
-		parser.out = parser.out[:0]
-		parseErr := parser.decode(&saved)
-		closeErr := file.Close()
-		if parseErr != nil {
-			return nil, fmt.Errorf("parse agent %q: %w", id, parseErr)
+		var idx mailboxIndex
+		data, err := os.ReadFile(filepath.Join(s.dir, "parent-index-v1", name))
+		hit := err == nil && json.Unmarshal(data, &idx) == nil && idx.Size == info.Size() && idx.Modified == info.ModTime().UnixNano() &&
+			idx.Inode == mailboxInode(info) && idx.Mailbox.Status.ID == id && idx.Mailbox.Config.ID == id
+		box := idx.Mailbox
+		if !hit {
+			file, err := os.Open(filepath.Join(s.dir, name))
+			if err != nil {
+				return nil, err
+			}
+			info, err = file.Stat()
+			if err != nil {
+				file.Close()
+				return nil, err
+			}
+			var saved struct {
+				Subagent parentMailbox `json:"subagent"`
+			}
+			if parser == nil {
+				parser = &mailboxJSON{ctx: ctx}
+			}
+			parser.r, parser.pos, parser.end, parser.offset, parser.readErr = file, 0, 0, 0, nil
+			parser.out = parser.out[:0]
+			parseErr := parser.decode(&saved)
+			closeErr := file.Close()
+			if parseErr != nil {
+				return nil, fmt.Errorf("parse agent %q: %w", id, parseErr)
+			}
+			if closeErr != nil {
+				return nil, closeErr
+			}
+			box = saved.Subagent
+			if box.Status.ID != id || box.Config.ID != id {
+				return nil, fmt.Errorf("agent metadata id mismatch")
+			}
+			s.writeMailboxIndex(name, info, box)
 		}
-		if closeErr != nil {
-			return nil, closeErr
+		if pending {
+			unanswered := false
+			for _, q := range box.ParentRequests {
+				if q.AnsweredAt == nil && q.CancelledAt == nil {
+					unanswered = true
+					break
+				}
+			}
+			if !unanswered {
+				empty[name] = info
+				continue
+			}
 		}
-		mailbox := saved.Subagent
-		if mailbox.Status.ID != id || mailbox.Config.ID != id {
-			return nil, fmt.Errorf("agent metadata id mismatch")
-		}
-		records = append(records, &agent.Record{Config: mailbox.Config, Status: mailbox.Status, ParentRequests: mailbox.ParentRequests, Archived: mailbox.Archived})
+		records = append(records, &agent.Record{Config: box.Config, Status: box.Status, ParentRequests: box.ParentRequests, Archived: box.Archived})
+	}
+	if pending {
+		s.indexMu.Lock()
+		s.emptyMailboxes = empty
+		s.indexMu.Unlock()
 	}
 	return records, nil
 }

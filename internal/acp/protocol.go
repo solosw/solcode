@@ -627,9 +627,6 @@ func availableModes() []SessionMode {
 
 func modeState(current permission.Mode) *SessionModeState {
 	current = permission.NormalizeMode(current)
-	if current == "" {
-		current = permission.ModeAuto
-	}
 	return &SessionModeState{
 		CurrentModeID:  string(current),
 		AvailableModes: availableModes(),

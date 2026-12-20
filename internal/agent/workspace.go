@@ -123,15 +123,28 @@ func NewLocalWorkspacePreparer(root string) WorkspacePreparer {
 		if err := ctx.Err(); err != nil {
 			return cfg, err
 		}
-		if cfg.SwarmID == "" {
-			cfg.WorkspaceMode, cfg.WorkDir = WorkspaceShared, cfg.ProjectWorkDir()
+		if cfg.SwarmID != "" && !ValidID(cfg.SwarmID) {
+			return cfg, fmt.Errorf("invalid swarm identity")
+		}
+		if cfg.WorkspaceMode == "" && cfg.SwarmID == "" {
+			cfg.WorkspaceMode = WorkspaceShared
+		}
+		switch cfg.WorkspaceMode {
+		case WorkspaceShared:
+			cfg.WorkDir = cfg.ProjectWorkDir()
 			return cfg, nil
+		case WorkspaceWorktree, WorkspaceEmpty:
+			if !ValidID(string(cfg.ID)) {
+				return cfg, fmt.Errorf("invalid agent identity")
+			}
+		default:
+			return cfg, fmt.Errorf("invalid agent workspace mode: %q", cfg.WorkspaceMode)
 		}
-		if !ValidID(cfg.SwarmID) || !ValidID(string(cfg.ID)) {
-			return cfg, fmt.Errorf("invalid swarm or agent identity")
-		}
-		if cfg.WorkspaceMode != WorkspaceWorktree && cfg.WorkspaceMode != WorkspaceEmpty {
-			return cfg, fmt.Errorf("swarm requires a private workspace policy")
+		// Give standalone private workspaces their own namespace without
+		// assigning a message group or colliding with a previous agent ID.
+		namespace := cfg.SwarmID
+		if namespace == "" {
+			namespace = NewID("workspace")
 		}
 		base := root
 		if base == "" {
@@ -146,7 +159,7 @@ func NewLocalWorkspacePreparer(root string) WorkspacePreparer {
 			return cfg, err
 		}
 		projectHash := sha256.Sum256([]byte(project))
-		workspace, err := filepath.Abs(filepath.Join(base, fmt.Sprintf("%x", projectHash[:12]), cfg.SwarmID, string(cfg.ID), "workspace"))
+		workspace, err := filepath.Abs(filepath.Join(base, fmt.Sprintf("%x", projectHash[:12]), namespace, string(cfg.ID), "workspace"))
 		if err != nil {
 			return cfg, err
 		}
@@ -165,7 +178,7 @@ func NewLocalWorkspacePreparer(root string) WorkspacePreparer {
 				return cfg, err
 			}
 			cfg.WorkspaceBaseCommit = strings.TrimSpace(commit)
-			cfg.WorkspaceBranch = "solcode/" + cfg.SwarmID + "/" + string(cfg.ID)
+			cfg.WorkspaceBranch = "solcode/" + namespace + "/" + string(cfg.ID)
 		}
 		if err := os.MkdirAll(filepath.Dir(workspace), 0700); err != nil {
 			return cfg, err
@@ -315,7 +328,10 @@ func (c *Coordinator) inheritWorkspace(ctx context.Context, cfg *AgentConfig) er
 		if filepath.Clean(group.ProjectDir) != filepath.Clean(cfg.ProjectDir) {
 			return fmt.Errorf("swarm is outside the current project")
 		}
-		cfg.SwarmID, cfg.WorkspaceMode = group.ID, group.WorkspaceMode
+		cfg.SwarmID = group.ID
+		if cfg.WorkspaceMode == "" {
+			cfg.WorkspaceMode = group.WorkspaceMode
+		}
 	}
 	return nil
 }

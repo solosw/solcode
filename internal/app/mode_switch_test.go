@@ -18,7 +18,7 @@ import (
 
 func TestSwitchModeRequiresPlanAsGatewayAndApproval(t *testing.T) {
 	var approvals []string
-	application := &App{Permissions: permission.NewService(permission.ModeAuto)}
+	application := &App{Permissions: permission.NewService(permission.ModeBot)}
 	application.Permissions.SetAskFunc(func(toolName, description string) bool {
 		approvals = append(approvals, toolName+":"+description)
 		return true
@@ -48,13 +48,13 @@ func TestSwitchModeRequiresPlanAsGatewayAndApproval(t *testing.T) {
 }
 
 func TestSwitchModeDoesNotChangeModeWhenApprovalIsDenied(t *testing.T) {
-	application := &App{Permissions: permission.NewService(permission.ModeAuto)}
+	application := &App{Permissions: permission.NewService(permission.ModeBot)}
 	application.Permissions.SetAskFunc(func(string, string) bool { return false })
 
 	if err := application.SwitchMode(context.Background(), "plan"); err == nil || !strings.Contains(err.Error(), "user denied") {
 		t.Fatalf("auto -> plan error = %v, want approval denial", err)
 	}
-	if application.Permissions.Mode() != permission.ModeAuto {
+	if application.Permissions.Mode() != permission.ModeBot {
 		t.Fatalf("mode = %q, want auto", application.Permissions.Mode())
 	}
 }
@@ -86,7 +86,7 @@ func TestSwitchModeDeniedPlanExitsDoNotPersist(t *testing.T) {
 }
 
 func TestSwitchModeRequiresPlanForEveryNonPlanOrigin(t *testing.T) {
-	for _, origin := range []permission.Mode{permission.ModeAuto, permission.ModeAcceptEdits, permission.ModeBypass, permission.ModeGoal, permission.ModeUltra} {
+	for _, origin := range []permission.Mode{permission.ModeBot, permission.ModeAcceptEdits, permission.ModeBypass, permission.ModeGoal, permission.ModeUltra} {
 		for _, target := range []string{"bypass", "goal", "ultra", "ultrl"} {
 			if origin == permission.NormalizeMode(permission.Mode(target)) {
 				continue
@@ -116,7 +116,7 @@ func TestSwitchModeRequiresPlanForEveryNonPlanOrigin(t *testing.T) {
 func TestSwitchModePersistsApprovedTransition(t *testing.T) {
 	var persisted permission.Mode
 	application := &App{
-		Permissions: permission.NewService(permission.ModeAuto),
+		Permissions: permission.NewService(permission.ModeBot),
 		onModeChange: func(mode permission.Mode) error {
 			persisted = mode
 			return nil
@@ -142,7 +142,7 @@ func (c *modeSwitchIntegrationClient) Create(_ context.Context, req cpanthropic.
 }
 
 func TestModeSwitchToolPersistsTransitionAndRefreshesNextEngineRequest(t *testing.T) {
-	permissions := permission.NewService(permission.ModeAuto)
+	permissions := permission.NewService(permission.ModeBot)
 	registry := tool.NewRegistry()
 	client := &modeSwitchIntegrationClient{}
 	cfg := config.Default()
@@ -232,7 +232,7 @@ func TestSwitchModeSessionHandlerOwnsAtomicCommit(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint(fail), func(t *testing.T) {
 			cfg := config.Default()
-			application := &App{Config: cfg, Permissions: permission.NewService(permission.ModeAuto)}
+			application := &App{Config: cfg, Permissions: permission.NewService(permission.ModeBot)}
 			calls := 0
 			application.applyMode = func(next permission.Mode) error {
 				calls++
@@ -249,7 +249,7 @@ func TestSwitchModeSessionHandlerOwnsAtomicCommit(t *testing.T) {
 			}
 			want := permission.ModePlan
 			if fail {
-				want = permission.ModeAuto
+				want = permission.ModeBot
 			}
 			if application.Permissions.Mode() != want {
 				t.Fatalf("mode=%s", application.Permissions.Mode())

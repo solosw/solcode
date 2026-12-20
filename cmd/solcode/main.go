@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -62,7 +63,7 @@ func main() {
 	flag.BoolVar(&backendMode, "backend", false, "Internal: run singleton ACP backend")
 	flag.BoolVar(&standalone, "standalone", false, "Run without the singleton backend")
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "Usage: solcode [flags] [serve | acp | backend start|status|stop|event SESSION NAME PROMPT]")
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: solcode [flags] [serve | acp | backend start|status|memory|heap|stop|event SESSION NAME PROMPT]")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -100,7 +101,7 @@ func main() {
 		if flag.NArg() > 1 {
 			command = strings.ToLower(strings.TrimSpace(flag.Arg(1)))
 		}
-		if command == "status" || command == "stop" || command == "event" {
+		if command == "heap" || command == "memory" || command == "status" || command == "stop" || command == "event" {
 			if err := runBackendCommand(command); err != nil {
 				fmt.Fprintf(os.Stderr, "backend %s: %v\n", command, err)
 				os.Exit(1)
@@ -270,7 +271,32 @@ func newACPServer(cfg config.Config, timeout time.Duration, maxTurns int) *acp.S
 }
 
 func runACP(cfg config.Config, timeout time.Duration, maxTurns int) error {
-	return newACPServer(cfg, timeout, maxTurns).Serve(context.Background(), os.Stdin, os.Stdout)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startServerMemoryManagement(ctx)
+	return newACPServer(cfg, timeout, maxTurns).Serve(ctx, os.Stdin, os.Stdout)
+}
+
+// Run once per server process, independent of the number of ACP connections.
+func startServerMemoryManagement(ctx context.Context) {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(512 << 20)
+	}
+	go periodicGC(ctx)
+}
+
+func periodicGC(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			// FreeOSMemory forces a GC and asks the OS to reclaim unused heap pages.
+			debug.FreeOSMemory()
+		}
+	}
 }
 
 const backendIdleTimeout = 30 * time.Minute
@@ -307,6 +333,27 @@ func runBackendCommand(command string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	switch command {
+	case "heap":
+		f, err := os.CreateTemp("", "solcode-heap-*.pprof")
+		if err != nil {
+			return err
+		}
+		err = singleton.HeapProfile(ctx, path, f)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			os.Remove(f.Name())
+			return err
+		}
+		fmt.Println(f.Name())
+		return nil
+	case "memory":
+		stats, err := singleton.Memory(ctx, path)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(stats)
 	case "status":
 		if singleton.Status(ctx, path) {
 			fmt.Println("running")
@@ -353,6 +400,7 @@ func runBackend(cfg config.Config, timeout time.Duration, maxTurns int) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	startServerMemoryManagement(ctx)
 	idle := backendIdleTimeout
 	if cfg.AgentServer.Enabled {
 		idle = 0

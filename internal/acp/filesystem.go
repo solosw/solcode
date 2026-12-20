@@ -28,22 +28,22 @@ func (s *Server) textFileSystem(sessionID string, capabilities FSClientCapabilit
 
 func (f *clientTextFileSystem) sessionMode() permission.Mode {
 	if f == nil || f.server == nil {
-		return permission.ModeAuto
+		return permission.ModeConfirm
 	}
 	sess := f.server.getSession(f.sessionID)
 	if sess == nil || sess.application == nil || sess.application.Permissions == nil {
-		return permission.ModeAuto
+		return permission.ModeConfirm
 	}
 	return sess.application.Permissions.Mode()
 }
 
 // clientWriteEnabled reports whether writes should go through the client FS.
-// Bypass/Goal/Ultra already skip agent-side permission prompts; routing writes through
+// Bot/Bypass/Goal/Ultra already skip agent-side permission prompts; routing writes through
 // fs/write_text_file would still let many clients show a second accept dialog.
 // Falling back to local disk keeps these modes prompt-free.
 func (f *clientTextFileSystem) clientWriteEnabled() bool {
 	switch f.sessionMode() {
-	case permission.ModeBypass, permission.ModeGoal, permission.ModeUltra:
+	case permission.ModeBot, permission.ModeBypass, permission.ModeGoal, permission.ModeUltra:
 		return false
 	default:
 		return true

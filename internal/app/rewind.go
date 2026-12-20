@@ -164,6 +164,10 @@ type checkpointBinding struct {
 
 func (a *App) bindRunCheckpoint(ctx context.Context, uctx *tool.UseContext) {
 	binding, _ := ctx.Value(checkpointRunKey{}).(checkpointBinding)
+	// A private workspace has no paths in the parent project snapshot.
+	if uctx.ProjectDir != "" && filepath.Clean(uctx.WorkDir) != filepath.Clean(uctx.ProjectDir) {
+		binding = checkpointBinding{check: binding.check}
+	}
 	uctx.FingerprintBaseline = binding.baseline
 	uctx.FingerprintExcludeDir = binding.excludeDir
 	uctx.CaptureCheckpoint = binding.capture

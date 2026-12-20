@@ -9,7 +9,7 @@ import (
 )
 
 func TestPermissionServiceAskAllowsDestructive(t *testing.T) {
-	service := permission.NewService(permission.ModeAuto)
+	service := permission.NewService(permission.ModeConfirm)
 	asked := false
 	service.SetAskFunc(func(toolName, description string) bool {
 		asked = true
@@ -25,7 +25,7 @@ func TestPermissionServiceAskAllowsDestructive(t *testing.T) {
 }
 
 func TestPermissionServiceAskDeniesWhenUserRefuses(t *testing.T) {
-	service := permission.NewService(permission.ModeAuto)
+	service := permission.NewService(permission.ModeConfirm)
 	service.SetAskFunc(func(toolName, description string) bool {
 		return false
 	})
@@ -36,7 +36,7 @@ func TestPermissionServiceAskDeniesWhenUserRefuses(t *testing.T) {
 }
 
 func TestPermissionServiceReadOnlySkipsAsk(t *testing.T) {
-	service := permission.NewService(permission.ModeAuto)
+	service := permission.NewService(permission.ModeConfirm)
 	service.SetAskFunc(func(toolName, description string) bool {
 		t.Fatal("ask callback should not be invoked for read-only tools")
 		return true

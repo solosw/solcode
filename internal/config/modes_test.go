@@ -16,7 +16,7 @@ func TestPermissionModeSettingsAndLegacyUltra(t *testing.T) {
 		{"nested ultra", `{"permissions":{"mode":"ultra"}}`, permission.ModeUltra},
 		{"nested legacy", `{"permissions":{"mode":"ultrl"}}`, permission.ModeUltra},
 		{"nested takes precedence", `{"permission_mode":"plan","permissions":{"mode":"ultrl"}}`, permission.ModeUltra},
-		{"nested auto wins", `{"permission_mode":"ultra","permissions":{"mode":"auto"}}`, permission.ModeAuto},
+		{"nested auto wins", `{"permission_mode":"ultra","permissions":{"mode":"auto"}}`, permission.ModeBot},
 		{"allowlist retains top-level mode", `{"permission_mode":"ultrl","permissions":{"allow":["View"]}}`, permission.ModeUltra},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -464,6 +464,34 @@ func TestDiskBaselineOutsideExplicitEditPreservesStoreBoundary(t *testing.T) {
 	}
 }
 
+func TestBotPrivateChildKeepsProjectCheckpointSeparate(t *testing.T) {
+	work, private := t.TempDir(), t.TempDir()
+	a := &App{Config: config.Config{WorkDir: work, Session: config.SessionConfig{Dir: t.TempDir()}}}
+	ctx, end, err := a.beginCheckpointRun(t.Context(), "session", work, "delegate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	reg := tool.NewRegistry()
+	reg.Register(tool.NewWriteTool(), tool.NewBashTool())
+	eng := engine.NewEngine(engine.Config{Tools: reg, Permissions: permission.NewService(permission.ModeBot), BindCheckpoint: a.bindRunCheckpoint})
+	cfg := agent.AgentConfig{ID: "child", RunID: "run", Role: agent.AgentRoleTask, AgentType: "worker", WorkDir: private, ProjectDir: work, WorkspaceMode: agent.WorkspaceEmpty}
+	for _, call := range []engine.ToolCall{
+		{Name: "Write", Input: json.RawMessage(`{"path":"child.txt","content":"private"}`)},
+		{Name: "Bash", Input: json.RawMessage(`{"command":"printf done >> child.txt"}`)},
+	} {
+		if out := eng.ExecuteChildTool(ctx, cfg, call, nil); out.IsError {
+			t.Fatalf("%s: %+v", call.Name, out.Content)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(private, "child.txt")); err != nil || string(data) != "privatedone" {
+		t.Fatalf("private file: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "child.txt")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected project change: %v", err)
+	}
+}
+
 func TestDetachedRunKeepsParentCheckpointIdentity(t *testing.T) {
 	for _, advance := range []bool{false, true} {
 		t.Run(fmt.Sprintf("advance=%t", advance), func(t *testing.T) {

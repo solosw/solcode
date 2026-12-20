@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
 	"github.com/solosw/solcode/internal/agent"
@@ -82,6 +84,64 @@ func v2TestPrompt(t *testing.T, c *harnessClient, p map[string]any) string {
 		t.Fatalf("v2 session/prompt = %s (%v)", raw, err)
 	}
 	return result.MessageID
+}
+
+func TestIdlePromptCache(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Session.Dir = dir
+		sess := &acpSession{id: "idle", cfg: cfg, application: &app.App{}}
+		first := v2PromptRecord{MessageID: "user-1", Key: "dedup", Content: []json.RawMessage{json.RawMessage(`{"type":"text","text":"hello"}`)}}
+		if err := sess.saveV2PromptsLocked([]v2PromptRecord{first}); err != nil {
+			t.Fatal(err)
+		}
+		advance := func() { time.Sleep(time.Minute); synctest.Wait() }
+		sess.endPrompt()
+		advance()
+		if sess.v2Prompts[0].Content == nil {
+			t.Fatal("lost in-memory prompt")
+		}
+		sess.application.Sessions = session.NewManager(session.NewFileStore(dir), "idle")
+		if err := sess.saveV2PromptsLocked(sess.v2Prompts); err != nil {
+			t.Fatal(err)
+		}
+		sess.endPrompt()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if !sess.beginPrompt(ctx, cancel) {
+			t.Fatal("busy")
+		}
+		advance()
+		if sess.v2Prompts[0].Content == nil {
+			t.Fatal("released active prompt")
+		}
+		sess.endPrompt()
+		advance()
+		if r := sess.v2Prompts[0]; r.Content != nil || r.Key != first.Key || r.MessageID != first.MessageID {
+			t.Fatal("expected only metadata while idle")
+		}
+		sess.id = "missing"
+		if err := sess.restorePromptBodiesLocked(); err == nil {
+			t.Fatal("accepted missing history")
+		}
+		sess.id = "idle"
+		if err := sess.restorePromptBodiesLocked(); err != nil {
+			t.Fatal(err)
+		}
+		second := v2PromptRecord{MessageID: "agent-message-test", Content: first.Content}
+		if err := sess.saveV2PromptsLocked(append(sess.v2Prompts, second)); err != nil {
+			t.Fatal(err)
+		}
+		records, err := readV2Prompts(dir, sess.id)
+		if err != nil || len(records) != 2 || records[0].Key != first.Key || records[1].MessageID != second.MessageID {
+			t.Fatalf("history: %v %v", records, err)
+		}
+		var block ContentBlock
+		if err := json.Unmarshal(records[0].Content[0], &block); err != nil || block.Text != "hello" {
+			t.Fatalf("original content: %v %v", block, err)
+		}
+	})
 }
 
 func TestACPV2SkillPromptResumeAndDeduplication(t *testing.T) {

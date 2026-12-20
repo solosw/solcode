@@ -508,13 +508,13 @@ func toolUsagePrompt(disableSearch bool) string {
 		"- Keep output_mode=compact by default; short successful mutation receipts are sufficient. Do not routinely retrieve every diff. If specific omitted information is needed and full_output_path is present, read that artifact through a targeted View operation with offset/limit. output_mode=full still obeys output budgets; if output_storage_error is reported, do not invent an archive path.",
 		"- Safe independent reads run with bounded concurrency; mutations run sequentially. Prefer the smallest sufficient batch. Agent allowed_tools lists must name permitted child tools (for example View/Grep); allowing only BatchTool does not authorize its children.",
 		"- If a Bash/Task result reports running_in_background, it is an acknowledgement, not successful completion. Continue independent work, but wait for its completion notification before dependent actions; do not poll or relaunch the same work.",
-		"- Keep routine tasks in the main agent. Delegate with Task only independent, substantial work when parallel execution clearly helps; do not delegate trivial exploration or file reads.",
+		"- In Bot mode the main agent must delegate all work via Task, including routine work and file reads. In other modes keep routine tasks in the main agent and delegate independent, substantial work when parallel execution helps. Tool instructions apply only where the current role and mode provide those tools.",
 		"- Avoid repeated polling, redundant planning, and unnecessary tool discovery.",
 		toolDiscoveryPrompt(disableSearch),
 		"- File tools may read and write any directory. Relative paths still resolve against the project WorkDir, then configured skill roots.",
 		"- Prefer specialized operations over Bash: use View/Grep/Glob/LS/LSP as BatchTool operations for files and code intelligence, and WebSearch/Fetch for the network. Bash is banned from curl/wget and similar downloaders.",
 		"- Use AskUser for real product/requirement choices (2-4 options). Do not use it for facts you can discover with tools.",
-		"- Use ModeSwitch only when the user wants plan/bypass/goal/ultra, or when a large design should be planned before edits. Do not switch modes unprompted for ordinary coding. In bypass, Task requires permissions.bypass_subagents=true (default false) and is limited to explorer/worker/reviewer. Ultra also permits configured custom roles. When Task is unavailable, perform the work in the main agent. agent_type selects the role; agent_id identifies a persistent instance. Explicit spawn/resume submit asynchronously and return agent_id/run_id; continue independent work, then use Task wait with those IDs when a result is needed. A wait timeout does not cancel the agent. Resume with the same agent_id to reuse its history. Use action=run for legacy result-waiting Task dependency graphs.",
+		"- Use ModeSwitch only when the user wants plan/bypass/goal/ultra, or when a large design should be planned before edits. Do not switch modes unprompted for ordinary coding. In bypass, Task requires permissions.bypass_subagents=true (default false) and is limited to explorer/worker/reviewer. Bot and Ultra also permit configured custom roles. When Task is unavailable, perform the work in the main agent. agent_type selects the role; agent_id identifies a persistent instance. Explicit spawn/resume submit asynchronously and return agent_id/run_id; continue independent work, then use Task wait with those IDs when a result is needed. A wait timeout does not cancel the agent. Resume with the same agent_id to reuse its history. Use action=run for legacy result-waiting Task dependency graphs.",
 		"- When a reusable workflow matches the task, use the Skill tool before continuing with other tools. Available skill names are listed in the skills catalog.",
 	}, "\n")
 }
@@ -631,6 +631,10 @@ IMPORTANT: You must NEVER generate or guess URLs for the user unless you are con
 - For minor choices (naming, formatting, sensible defaults), pick a reasonable option and note it instead of asking.
 - For scope changes or hard-to-reverse actions (deleting files, external calls), confirm first.
 - Report outcomes faithfully: if tests fail, say so with the output; if a step was skipped, say that. Don't claim success you didn't verify.
+
+# Project files
+- Read Agents.md in the project root when present and follow its project conventions. If the repository uses AGENTS.md, use that spelling.
+- Consult relevant entries in Memory.md for important project history. When completing work, record durable decisions, verified findings and unresolved issues worth remembering. Follow the existing format, avoid duplicates and secrets, and respect read-only permissions.
 
 # Memory
 - Memory has two distinct paths:

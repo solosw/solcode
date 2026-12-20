@@ -30,7 +30,7 @@ func (c *modeSwitchClient) Create(_ context.Context, req cpanthropic.MessageRequ
 }
 
 func TestEngineRefreshesPlanContextAfterModeSwitch(t *testing.T) {
-	permissions := permission.NewService(permission.ModeAuto)
+	permissions := permission.NewService(permission.ModeBot)
 	client := &modeSwitchClient{mode: permissions}
 	engine := NewEngine(Config{Client: client, Permissions: permissions, MaxTurns: 1, ModelName: "test"})
 

@@ -17,7 +17,7 @@ import (
 
 func TestParentQuestionRoundTripsWithParallelChildren(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	for _, mode := range []string{"spawn", "legacy-graph"} {
+	for _, mode := range []string{"spawn", "legacy-graph", "bot-swarm"} {
 		for _, background := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/background=%v", mode, background), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
@@ -64,7 +64,11 @@ func TestParentQuestionRoundTripsWithParallelChildren(t *testing.T) {
 					if call == 1 {
 						a := map[string]any{"id": "A", "agent_type": "explorer", "description": "A", "prompt": "work-A", "allowed_tools": []string{"View"}}
 						b := map[string]any{"id": "B", "agent_type": "reviewer", "description": "B", "prompt": "work-B", "allowed_tools": []string{"View"}}
-						if mode == "spawn" {
+						if mode == "bot-swarm" {
+							a["swarm"], b["swarm"] = true, true
+							a["workspace"], b["workspace"] = "shared", "empty"
+						}
+						if mode == "spawn" || mode == "bot-swarm" {
 							a["action"] = "spawn"
 							b["action"] = "spawn"
 							return backgroundMessage(t, backgroundCall("spawn-A", tool.TaskToolName, a), backgroundCall("spawn-B", tool.TaskToolName, b)), nil
@@ -87,8 +91,14 @@ func TestParentQuestionRoundTripsWithParallelChildren(t *testing.T) {
 					}
 					return backgroundMessage(t), nil
 				})
-				eng := NewEngine(Config{Client: client, Tools: reg, ModelName: "parent", SubagentModelName: "child", MaxTurns: 30, BackgroundTasksEnabled: background, BackgroundYieldAfter: time.Nanosecond, Permissions: permission.NewServiceWithConfig(permission.Config{Mode: permission.ModeBypass, BypassSubagents: true})})
+				perms := permission.NewServiceWithConfig(permission.Config{Mode: permission.ModeBypass, BypassSubagents: true})
+				if mode == "bot-swarm" {
+					perms = permission.NewService(permission.ModeBot)
+					perms.SetAskFunc(func(name, _ string) bool { t.Errorf("unexpected approval for %s", name); return false })
+				}
+				eng := NewEngine(Config{Client: client, Tools: reg, ModelName: "parent", SubagentModelName: "child", MaxTurns: 30, BackgroundTasksEnabled: background, BackgroundYieldAfter: time.Nanosecond, Permissions: perms})
 				c = agent.NewCoordinator(eng)
+				c.SetWorkspacePreparer(agent.NewLocalWorkspacePreparer(t.TempDir()))
 				defer c.Close()
 				reg.Register(tool.NewTaskTool(c), tool.NewAskParentTool(c), tool.NewReplyChildTool(c))
 				result := eng.RunWithHistory(ctx, RunRequest{SessionID: "session", AgentConfig: agent.AgentConfig{ID: "main", Role: agent.AgentRoleMain, WorkDir: scope.WorkDir, Prompt: "coordinate"}})
@@ -98,6 +108,12 @@ func TestParentQuestionRoundTripsWithParallelChildren(t *testing.T) {
 				records, err := c.Records(ctx, scope)
 				if err != nil || len(records) != 2 {
 					t.Fatalf("children=%d err=%v", len(records), err)
+				}
+				if mode == "bot-swarm" {
+					a, b := records[0].Config, records[1].Config
+					if a.SwarmID == "" || a.SwarmID != b.SwarmID || a.WorkDir == b.WorkDir || (a.WorkDir != scope.WorkDir && b.WorkDir != scope.WorkDir) {
+						t.Fatalf("incorrect Bot swarm placement: %s/%s and %s/%s", a.SwarmID, a.WorkDir, b.SwarmID, b.WorkDir)
+					}
 				}
 				for _, r := range records {
 					if r.Status.State != agent.AgentIdle || r.Result.Error != "" || len(r.ParentRequests) != 2 {

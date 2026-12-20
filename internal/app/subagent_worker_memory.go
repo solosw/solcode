@@ -73,7 +73,7 @@ func (a *App) readWorkerMemory(ctx context.Context, cfg agent.AgentConfig, req t
 		return tool.MemoryReadResult{}, err
 	}
 	if a.Permissions != nil {
-		decision := a.Permissions.Check(selected, input)
+		decision := a.Permissions.CheckForAgent(selected, input, true)
 		if !decision.Allowed {
 			return tool.MemoryReadResult{}, fmt.Errorf("%s", decision.Reason)
 		}

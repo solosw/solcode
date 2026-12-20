@@ -66,7 +66,7 @@ func TestPTCPublicBuiltinsAndImageResult(t *testing.T) {
 		}
 		return backgroundMessage(t), nil
 	})
-	eng := NewEngine(Config{Client: client, Tools: registry, Hooks: hook.NewRuntime(hook.DefaultConfig()), Permissions: permission.NewService(permission.ModeAuto), MaxTurns: 3,
+	eng := NewEngine(Config{Client: client, Tools: registry, Hooks: hook.NewRuntime(hook.DefaultConfig()), Permissions: permission.NewService(permission.ModeConfirm), MaxTurns: 3,
 		OnToolStart: func(name string, _ json.RawMessage, id string) {
 			starts++
 			if name != tool.BatchToolName || id != "program" {

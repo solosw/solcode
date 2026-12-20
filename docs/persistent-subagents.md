@@ -2,11 +2,34 @@
 
 Task is disabled in Bypass by default. Enable **Settings → Features → Bypass
 sub-agents** or set `"permissions": {"bypass_subagents": true}` to allow the three
-built-in roles: explorer, worker and reviewer. Ultra is unaffected by this toggle
-and additionally permits configured custom roles. Delegation requires one of
+built-in roles: explorer, worker and reviewer. Bot and Ultra ignore this toggle
+and also permit configured custom roles. Delegation requires one of
 these modes even with a tool allowlist. Task graphs, dependencies,
 user-configured model selection, retries and automatic background completion remain
 supported. `AskParent` and `ReplyChild` provide run-specific parent/child questions.
+
+## Bot mode
+
+The main agent delegates project work through `Task`. Children use `AskParent` and receive
+answers via `ReplyChild`. Only the main agent can use `AskUser`. Tool approvals and the
+optional Jev preflight are skipped. Explicit denies, role limits, hooks and
+`allowed_tools` still apply. Children use `Task` only for messaging and mailbox history.
+
+On `spawn` or `run`, the main agent can set `swarm` and `workspace` for each new child.
+Graph items can override the graph defaults. A normal task shares the project.
+With `swarm: true`, children join the same group for this request. The default is a
+Git worktree in a repository and a private empty directory elsewhere.
+
+| workspace | Working directory |
+| --- | --- |
+| `shared` | Original project, including local edits |
+| `git` | Dedicated Git worktree and branch, requires a Git working tree |
+| `empty` | Dedicated empty directory |
+
+For example, `{"action":"spawn","description":"Test fixes","prompt":"Run the test suite","swarm":true,"workspace":"git"}`
+runs in a private worktree. Use `status` to locate its changes and delegate integration
+and verification to a worker. Private directories are separate from parent project
+undo and do not sandbox file access. Resume keeps the original directory and group.
 
 ## Runtime and workspaces
 
@@ -180,8 +203,7 @@ Multiple Explorers can coexist, each with its own history. A new child defaults
 to worker when agent_type is omitted (including legacy Task calls). Resume
 restores the saved type, permits omitting description, and rejects attempts to
 change agent_type. list/status include agent_type. Untyped legacy instances
-remain resumable in Ultra; Bypass rejects them rather than silently assigning a
-new role.
+remain resumable in Bot and Ultra. Bypass rejects them.
 
 The embedded definitions are packaged with Go embed:
 
@@ -209,7 +231,7 @@ allowed_tools = ["View", "Grep", "Glob", "LS", "LSP"]
 
 Supported keys are description, instructions, model, and allowed_tools. Unknown
 keys and malformed TOML fail explicitly. Custom filenames define additional roles
-in Ultra only. New roles cannot be registered for Bypass via configuration.
+in Bot and Ultra. Bypass only supports built-in roles.
 Model selection is user-controlled: role TOML `model` > `subagents.model` in
 settings > inherited main model. Set `subagents.model` in Settings → Features or
 settings.json; use an API model ID accepted by the active chat provider, or

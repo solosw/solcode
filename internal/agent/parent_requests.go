@@ -64,9 +64,9 @@ func (c *Coordinator) ParentQuestions(ctx context.Context, scope Scope) ([]Paren
 	var err error
 	lightweight := false
 	if store, ok := c.store.(interface {
-		ListParentMailboxes(context.Context) ([]*Record, error)
+		ListPendingMailboxes(context.Context) ([]*Record, error)
 	}); ok {
-		records, err = store.ListParentMailboxes(ctx)
+		records, err = store.ListPendingMailboxes(ctx)
 		lightweight = true
 	} else {
 		records, err = c.Records(ctx, scope)

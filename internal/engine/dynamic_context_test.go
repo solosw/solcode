@@ -208,7 +208,7 @@ func TestEngineModeChangesAppendAndDeactivateOldPlanOverlay(t *testing.T) {
 				t.Fatal("missing plan overlay")
 			}
 			previous = req.Messages
-			permissions.SetMode(permission.ModeAuto)
+			permissions.SetMode(permission.ModeBot)
 			return backgroundMessage(t, dynamicReadCall("read", 0)), nil
 		}
 		requireMessagePrefix(t, previous, req.Messages)

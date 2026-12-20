@@ -2,6 +2,7 @@ package singleton
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
+	"runtime/pprof"
 	"sync"
 	"time"
 )
@@ -17,6 +20,8 @@ const protocolVersion = "SC01"
 const acknowledgement = "OK01"
 const stopRequest = "ST01"
 const healthRequest = "HE01"
+const memoryRequest = "ME01"
+const heapRequest = "HP01"
 
 var ErrBackendRunning = errors.New("singleton backend is already running")
 
@@ -206,6 +211,22 @@ func serveConn(ctx context.Context, conn net.Conn, handler func(context.Context,
 		return
 	}
 	switch string(request[:]) {
+	case heapRequest:
+		if _, err := io.WriteString(conn, acknowledgement); err != nil {
+			return
+		}
+		// Snapshot sampled allocations without forcing GC or exposing an HTTP listener.
+		_ = pprof.WriteHeapProfile(conn)
+	case memoryRequest:
+		if _, err := io.WriteString(conn, acknowledgement); err != nil {
+			return
+		}
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		_ = json.NewEncoder(conn).Encode(MemoryStats{
+			PID: os.Getpid(), Goroutines: runtime.NumGoroutine(), Limit: debug.SetMemoryLimit(-1),
+			Managed: m.Sys - m.HeapReleased, HeapAlloc: m.HeapAlloc, HeapInuse: m.HeapInuse, HeapIdle: m.HeapIdle, HeapReleased: m.HeapReleased, TotalAlloc: m.TotalAlloc, NumGC: m.NumGC, ForcedGC: m.NumForcedGC, LastGC: m.LastGC, GCCPUFraction: m.GCCPUFraction,
+		})
 	case healthRequest:
 		_, _ = io.WriteString(conn, acknowledgement)
 	case stopRequest:
@@ -248,6 +269,66 @@ func Stop(ctx context.Context, path string) error {
 	}
 	defer conn.Close()
 	return handshake(conn, stopRequest)
+}
+
+// MemoryStats reports Go runtime accounting, which excludes non-Go mappings and differs from RSS.
+type MemoryStats struct {
+	PID           int     `json:"pid"`
+	Goroutines    int     `json:"goroutines"`
+	Limit         int64   `json:"limit_bytes"`
+	Managed       uint64  `json:"managed_bytes"`
+	HeapAlloc     uint64  `json:"heap_alloc_bytes"`
+	HeapInuse     uint64  `json:"heap_inuse_bytes"`
+	HeapIdle      uint64  `json:"heap_idle_bytes"`
+	HeapReleased  uint64  `json:"heap_released_bytes"`
+	TotalAlloc    uint64  `json:"total_alloc_bytes"`
+	NumGC         uint32  `json:"num_gc"`
+	ForcedGC      uint32  `json:"forced_gc"`
+	LastGC        uint64  `json:"last_gc_unix_nano"`
+	GCCPUFraction float64 `json:"gc_cpu_fraction"`
+}
+
+func Memory(ctx context.Context, path string) (MemoryStats, error) {
+	var stats MemoryStats
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", path)
+	if err != nil {
+		return stats, err
+	}
+	defer conn.Close()
+	if err = handshake(conn, memoryRequest); err != nil {
+		return stats, fmt.Errorf("backend memory request failed (check backend version): %w", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
+	_ = conn.SetReadDeadline(deadline)
+	err = json.NewDecoder(conn).Decode(&stats)
+	return stats, err
+}
+
+// HeapProfile reads a binary pprof snapshot over the existing local socket.
+func HeapProfile(ctx context.Context, path string, dst io.Writer) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", path)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err = handshake(conn, heapRequest); err != nil {
+		return fmt.Errorf("backend heap request failed (check backend version): %w", err)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	n, err := io.Copy(dst, conn)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 func Status(ctx context.Context, path string) bool {

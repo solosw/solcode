@@ -69,7 +69,7 @@ func TestACPCancelPendingBashPermission(t *testing.T) {
 			if err := json.Unmarshal(mustCall(t, client, MethodSessionNew, SessionNewParams{Cwd: workDir}), &created); err != nil {
 				t.Fatal(err)
 			}
-			client.server.getSession(created.SessionID).application.Permissions.SetMode(permission.ModeAuto)
+			client.server.getSession(created.SessionID).application.Permissions.SetMode(permission.ModeConfirm)
 			done := startCancelTestPrompt(client, created.SessionID, "run")
 			var pending jsonrpcMessage
 			select {
@@ -155,7 +155,7 @@ func TestACPPermissionRejectsAllowAfterCancellation(t *testing.T) {
 		t.Run(option, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			perms := permission.NewService(permission.ModeAuto)
+			perms := permission.NewService(permission.ModeConfirm)
 			sess := &acpSession{id: "session", application: &app.App{Permissions: perms}}
 			if !sess.beginPrompt(ctx, cancel) {
 				t.Fatal("could not begin prompt")

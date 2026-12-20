@@ -21,7 +21,7 @@ A terminal-based coding agent powered by Claude (Anthropic API) that can read, w
 - **Automatic service models** — Startup reads configured providers’ model catalogs without image-generation probes. Image tools activate only for positively identified image-generation models from non-Anthropic providers. Non-Anthropic embedding candidates are verified with a short synthetic `/v1/embeddings` request and enabled by default after a valid response; failed candidates are skipped, probing is bounded, and explicit `memory.embedding.enabled: false` skips verification and stays off. Embedding verification can incur a small API charge and never sends memory content. The memory Organizer defaults on with configured credentials: explicit USD token prices take precedence (input + output unit cost); otherwise selection prefers free/auto, DeepSeek, GLM, Kimi, GPT, Qwen, Claude, then Gemini. Manual service settings and explicit opt-outs win. Untouched discovered catalogs and service selections are runtime-only and are not saved.
 - **Project rules** — Markdown instructions in `<project>/.solcode/rules.md` and `.solcode/rules/*.md` are injected into the system prompt at startup.
 - **Hook system** — Execute shell commands on agent events (tool calls, results, completion).
-- **Permission modes** — `auto`, `accept_edits`, `bypass`, `plan`, `goal`, `ultra` — control how tools are authorized.
+- **Permission modes** — `bot`, `accept_edits`, `bypass`, `plan`, `goal`, `ultra` — control how tools are authorized.
 - **Sub-agent coordinator** — The `task` tool spawns isolated sub-agents for parallel or independent work.
 - **LSP integration** — Multi-language code intelligence via Language Server Protocol: go-to-definition, find references, hover, document/workspace symbols, and go-to-implementation. When enabled, `LSP` is a core model-visible tool on every turn. Language servers are launched by file extension (gopls, pyright, typescript-language-server, …); binaries on `PATH` are auto-detected, and you can override commands in settings.
 - **Inline diff rendering** — File edits (Edit/Write) show colored unified diffs directly in the TUI.
@@ -157,6 +157,10 @@ Config auto-discovery looks for `~/.solcode/settings.json`, `~/.solcode/settings
 ### HTTP MCP agent server
 
 The singleton backend exposes its tools over Streamable HTTP MCP by default at `http://127.0.0.1:10086/mcp`, including when started by ACP or CLI. `solcode serve` runs it in the foreground; flags go before the command, for example `solcode --config settings.json --workdir /path/to/project serve`. Stop it with Ctrl-C or `solcode backend stop`. If a backend is already running, stop it explicitly before starting one with different settings.
+
+Use `solcode backend heap` to save a sampled heap profile from the running backend to a private temporary file. Inspect the printed path with `go tool pprof -top -inuse_space FILE` for retained memory or `go tool pprof -top -alloc_space FILE` for cumulative allocations. The command uses the existing local socket and does not trigger GC.
+
+Run `solcode backend memory` to read a JSON snapshot from the running backend over its local socket. The command does not start a backend or force GC. Compare samples from the same PID after GC. `managed_bytes` reports Go runtime memory (Sys minus HeapReleased), `heap_alloc_bytes` counts allocated heap objects, and `total_alloc_bytes` is cumulative. Compare these with process RSS separately. The default Go soft limit is 512 MiB unless you set `GOMEMLIMIT` before startup.
 
 The listener starts only after acquiring the singleton ownership lock. While enabled, the backend stays running without ACP connections. It uses its own HTTP mux, which does not expose pprof. Change the loopback port or disable the endpoint in settings:
 
@@ -673,7 +677,7 @@ ACP clients can render three selectors from the `configOptions` returned by
 | `id` / `category` | Values |
 |-------------------|--------|
 | `model` | All models in the configured providers, with provider-qualified value IDs to distinguish duplicate names |
-| `mode` | `auto`, `accept_edits`, `bypass`, `plan`, `goal`, `ultra` (Solcode permission modes, not generic Ask/Code labels) |
+| `mode` | `bot`, `accept_edits`, `bypass`, `plan`, `goal`, `ultra` (Solcode permission modes, not generic Ask/Code labels) |
 | `thought_level` | Only the current model's declared `supported_efforts`, mapped to Solcode's `effort`; omitted when capabilities are unknown or empty |
 
 Use each option's advertised `value` rather than deriving it from its display name:
@@ -832,7 +836,7 @@ All configuration lives in a JSON file. Example:
   "thinking": true,
   "thinking_text": false,
   "effort": "high",
-  "permission_mode": "auto",
+  "permission_mode": "bot",
   "tui": {
     "theme": "dark",
     "background": "#101820"
@@ -907,7 +911,7 @@ The same switch is available under **Settings → Agents & tools → ToolSearch*
 | `thinking_text` | bool | Show thinking text in TUI |
 | `effort` | string | Thinking effort sent to the configured model; must be supported by its endpoint |
 | `supported_efforts` | string[] | Verified per-model (or legacy top-level) levels for ACP; omitted/null = unknown, empty = no adjustable reasoning |
-| `permission_mode` | string | One of `auto`, `accept_edits`, `bypass`, `yolo`, `plan` |
+| `permission_mode` | string | One of `bot` (default), `accept_edits`, `bypass`, `plan`, `goal`, `ultra` |
 | `permissions.bypass_subagents` | bool | Enable `Task` and explorer/worker/reviewer sub-agents in bypass; default `false`, does not affect ultra |
 | `providers` | array | Multi-provider configuration |
 | `skills.paths` | array | Directories to scan for skill files |
@@ -1273,7 +1277,7 @@ a new user task.
 
 | Mode | Behavior |
 |------|----------|
-| `auto` | Ask for destructive operations, auto-approve reads |
+| `bot` | Delegate project work to children without permission prompts. The main agent handles coordination, questions, progress, context and memory. |
 | `accept_edits` | Auto-approve file edits, ask for other destructive tools |
 | `bypass` | Skip permission prompts; `Task` and built-in sub-agents can be enabled in settings (disabled by default) |
 | `plan` | Read-only tools plus `TodoWrite` and `ModeSwitch`; no `Task` or sub-agents |
@@ -1284,6 +1288,12 @@ Switch permission modes at runtime with `Shift+Tab`; start a goal workflow throu
 ACP advertises all six modes in `session/new` and `session/load` and supports switching
 through `session/set_mode`. Mode changes are preserved when switching models or reloading features.
 
+Existing `auto` settings and requests select `bot`. This changes the approval policy.
+Bot allows child tools without prompting, including file writes and shell commands for workers.
+The main agent can use `Task`, `ReplyChild`, `AskUser`, `TodoWrite`, `acp_status`, `compress`,
+`decompress`, `search_context` and `WriteMemory`. Children ask via `AskParent`.
+See [Bot workspaces](docs/persistent-subagents.md#bot-mode) for per-task options.
+
 Legacy `ultrl` settings and requests are accepted as an alias of `ultra`; mode lists,
 current-mode updates, and saved runtime settings use the canonical `ultra` name.
 `yolo` remains an alias of `bypass`.
@@ -1292,7 +1302,7 @@ Enable **Settings → Features → Bypass sub-agents**, or set
 `"permissions": {"bypass_subagents": true}` in your settings file, to allow the
 built-in explorer, worker, and reviewer roles in bypass. Turning this off hides
 `Task` and blocks both `Task` and internal `Subagent` calls, including allowlisted
-calls. Ultra retains sub-agent access regardless of this toggle; task workflows
+calls. Bot and Ultra retain sub-agent access regardless of this toggle. Task workflows
 still require ultra.
 
 In **plan** mode, planning instructions are supplied through dynamic context. Mutating

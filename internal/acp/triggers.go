@@ -134,6 +134,7 @@ func (s *Server) sessionTriggerLoop(sess *acpSession) {
 			if s.isV2() {
 				raw, _ := json.Marshal(ContentBlock{Type: "text", Text: event.Prompt})
 				sess.mu.Lock()
+				err := sess.restorePromptBodiesLocked()
 				recordIndex := len(sess.v2Prompts)
 				record := v2PromptRecord{MessageID: event.Source + "-event-" + event.ID, Content: []json.RawMessage{raw}}
 				if event.Source == "agent" {
@@ -145,8 +146,7 @@ func (s *Server) sessionTriggerLoop(sess *acpSession) {
 						break
 					}
 				}
-				var err error
-				if recordIndex == len(sess.v2Prompts) {
+				if err == nil && recordIndex == len(sess.v2Prompts) {
 					err = sess.saveV2PromptsLocked(append(sess.v2Prompts, record))
 				}
 				sess.mu.Unlock()

@@ -12,7 +12,7 @@ import (
 )
 
 func agentReuseSchema(properties map[string]any) map[string]any {
-	properties["agent_type"] = map[string]any{"type": "string", "description": "Role at creation: explorer (read-only), worker (implementation, default), reviewer (read-only review), or a configured custom role in ultra. Immutable per agent_id; omit on resume."}
+	properties["agent_type"] = map[string]any{"type": "string", "description": "Role at creation: explorer (read-only), worker (implementation, default), reviewer (read-only review), or a configured custom role in Bot or ultra. Immutable per agent_id; omit on resume."}
 	properties["agent_id"] = map[string]any{"type": "string", "description": "Stable child agent id to resume; omit to create. Never use task_id here."}
 	properties["fork_context"] = map[string]any{"type": "string", "default": "full", "enum": []string{"none", "last_n", "full", "working_set"}, "description": "Context inheritance at creation only. Default full; if inherited context exceeds 80% of the configured child capacity, keep a recent complete-message window around 40%. none disables inheritance; resume reuses child history."}
 	properties["fork_last_n"] = map[string]any{"type": "integer", "minimum": 1, "description": "Recent user turns to inherit for last_n (default 10), including complete tool exchanges."}
@@ -70,8 +70,16 @@ func (t *taskTool) manage(ctx context.Context, uctx *UseContext, params TaskPara
 		}
 		return Result(string(data)), nil
 	}
+	var messageScope agent.MessageScope
+	if taskMessageAction(params.Action, params.HistoryKind) {
+		var err error
+		messageScope, err = t.taskMessageScope(ctx, uctx, agent.AgentID(params.AgentID))
+		if err != nil {
+			return ErrorResult(err.Error()), nil
+		}
+	}
 	if params.Action == "send" {
-		message, err := t.coordinator.SendMessage(ctx, taskMessageScope(uctx), agent.SendMessageRequest{AgentID: agent.AgentID(params.AgentID), RunID: params.RunID, MessageID: params.MessageID, Message: params.Message})
+		message, err := t.coordinator.SendMessage(ctx, messageScope, agent.SendMessageRequest{AgentID: agent.AgentID(params.AgentID), RunID: params.RunID, MessageID: params.MessageID, Message: params.Message})
 		if err != nil {
 			return ErrorResult(err.Error()), nil
 		}
@@ -85,7 +93,7 @@ func (t *taskTool) manage(ctx context.Context, uctx *UseContext, params TaskPara
 		if id == "" && uctx != nil {
 			id = agent.AgentID(uctx.AgentID)
 		}
-		messages, err := t.coordinator.MessageHistory(ctx, taskMessageScope(uctx), id)
+		messages, err := t.coordinator.MessageHistory(ctx, messageScope, id)
 		if err != nil {
 			return ErrorResult(err.Error()), nil
 		}

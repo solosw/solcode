@@ -47,7 +47,7 @@ Example request:
 
 | Solcode configuration ID | Behavior |
 | --- | --- |
-| `mode` | Auto, Accept Edits, Bypass, Plan, Goal, Ultra; the existing permission service remains authoritative |
+| `mode` | Bot, Accept Edits, Bypass, Plan, Goal, Ultra. Legacy `auto` resolves to `bot`. |
 | `model` | All configured providers/models, provider-qualified labels and opaque values; same-named models across providers stay distinct |
 | `reasoning_effort` | Model-specific `supported_efforts`, or compatibility defaults when omitted; `[]` disables the selector |
 

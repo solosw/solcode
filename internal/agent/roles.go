@@ -26,6 +26,11 @@ type RoleDefinition struct {
 
 var roleNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
+// ReadOnlyRole applies even when a project overrides the role's allowed_tools.
+func (cfg AgentConfig) ReadOnlyRole() bool {
+	return cfg.AgentType == "explorer" || cfg.AgentType == "reviewer"
+}
+
 func IsBuiltinType(name string) bool {
 	switch name {
 	case "explorer", "worker", "reviewer":

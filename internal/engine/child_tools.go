@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 
 	"github.com/solosw/solcode/internal/agent"
-	"github.com/solosw/solcode/internal/permission"
 	"github.com/solosw/solcode/internal/tool"
 )
 
@@ -60,10 +59,7 @@ func (e *Engine) ExecuteChildTool(ctx context.Context, cfg agent.AgentConfig, ca
 		}
 		allowed = agent.IntersectTools(allowed, role.AllowedTools)
 	}
-	mode := permission.ModeAuto
-	if e.config.Permissions != nil {
-		mode = e.config.Permissions.Mode()
-	}
+	mode := e.config.Permissions.Mode()
 	uctx := &tool.UseContext{
 		SessionID: string(cfg.ID), RunID: cfg.RunID, AgentID: string(cfg.ID), AgentRole: string(cfg.Role),
 		WorkDir: cfg.WorkDir, ProjectDir: cfg.ProjectWorkDir(), SwarmID: cfg.SwarmID, WorkspaceMode: cfg.WorkspaceMode,
@@ -126,7 +122,7 @@ func (e *Engine) ExecuteChildTool(ctx context.Context, cfg agent.AgentConfig, ca
 	uctx.BatchLookup = e.config.Tools.Find
 	uctx.BatchTools = e.config.Tools.All
 	executor := NewToolExecutorWithPermissions(e.config.Tools, e.config.Hooks, e.config.Permissions).WithGuardrail(e.config.Guardrail).WithAllowedTools(allowed)
-	executor.readOnly = cfg.AgentType == "explorer" || cfg.AgentType == "reviewer"
+	executor.readOnly = cfg.ReadOnlyRole()
 	uctx.BatchDispatch = func(batchCtx context.Context, name string, input json.RawMessage) (*tool.ContentBlock, error) {
 		if name == tool.BatchToolName {
 			return nil, fmt.Errorf("nested batches are not supported")

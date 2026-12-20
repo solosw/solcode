@@ -137,6 +137,9 @@ func (s *Server) handleV2Resume(ctx context.Context, msg jsonrpcMessage) error {
 		}
 		return s.conn.ReplyError(msg.ID, JSONRPCInternalError, err.Error())
 	}
+	sess.mu.Lock()
+	sess.schedulePromptReleaseLocked()
+	sess.mu.Unlock()
 	s.emitV2State(sess.id, "idle", "", nil)
 	if err := s.conn.Reply(msg.ID, v2SessionResult{ConfigOptions: v2ConfigOptions(sess.configOptions()), AvailableCommands: s.v2Commands(sess)}); err != nil {
 		return err

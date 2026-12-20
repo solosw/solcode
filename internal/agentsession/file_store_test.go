@@ -122,6 +122,74 @@ func BenchmarkListParentMailboxesIncreasingFileSizes(b *testing.B) {
 	}
 }
 
+func TestPendingMailboxIndexRecovery(t *testing.T) {
+	dir := t.TempDir()
+	reader, writer := agentsession.NewFileStore(dir), agentsession.NewFileStore(dir)
+	cfg := config()
+	cfg.ID = "indexed"
+	cfg.Prompt = "large private task"
+	record := &agent.Record{Config: cfg, Status: agent.AgentStatus{ID: cfg.ID, RunID: "run", State: agent.AgentWaitingParent}, Messages: []sdk.MessageParam{sdk.NewUserMessage(sdk.NewTextBlock("large private transcript"))}}
+	save := func() {
+		t.Helper()
+		if err := writer.Save(t.Context(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(n int) {
+		t.Helper()
+		got, err := reader.ListPendingMailboxes(t.Context())
+		if err != nil || len(got) != n || (n == 1 && got[0].ParentRequests[0].Question != "ready?") {
+			t.Fatalf("pending=%+v err=%v", got, err)
+		}
+	}
+	save()
+	check(0)
+	path := filepath.Join(dir, "subagents", "parent-index-v1", "indexed.json")
+	stale, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(stale), "large private") {
+		t.Fatalf("index includes transcript or unavailable: %v", err)
+	}
+	record.ParentRequests = []agent.ParentRequest{{ID: "req", RunID: "run", AgentID: cfg.ID, Question: "ready?"}}
+	save()
+	if err := os.WriteFile(path, stale, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	reader = agentsession.NewFileStore(dir)
+	check(1)
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if data, err := os.ReadFile(path); err != nil || !json.Valid(data) {
+		t.Fatal("index was not rebuilt")
+	}
+	record.ParentRequests[0].AnsweredAt = &record.CreatedAt
+	save()
+	check(0)
+	check(0)
+}
+
+func BenchmarkPendingMailboxes(b *testing.B) {
+	store := agentsession.NewFileStore(b.TempDir())
+	for i := range 16 {
+		cfg := config()
+		cfg.ID = agent.AgentID(fmt.Sprintf("mailbox-%02d", i))
+		if err := store.Save(b.Context(), &agent.Record{Config: cfg, Status: agent.AgentStatus{ID: cfg.ID}, Messages: []sdk.MessageParam{sdk.NewUserMessage(sdk.NewTextBlock(strings.Repeat("x", 1<<20)))}}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := store.ListPendingMailboxes(b.Context()); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got, err := store.ListPendingMailboxes(b.Context()); err != nil || len(got) != 0 {
+			b.Fatalf("pending=%v err=%v", got, err)
+		}
+	}
+}
+
 func TestListParentMailboxesRejectsInvalidMetadata(t *testing.T) {
 	for _, data := range []string{
 		`{"subagent":`,

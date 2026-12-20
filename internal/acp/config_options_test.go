@@ -173,6 +173,7 @@ func TestACPSetConfigOptionRejectsInvalidRequests(t *testing.T) {
 		{"sessionId": "", "configId": "mode", "value": "plan"},
 		{"configId": "missing", "value": "plan"},
 		{"configId": "mode", "value": "unknown"},
+		{"configId": "mode", "value": "auto"},
 		{"configId": "mode", "value": "ultrl"}, // New select values must be advertised canonical IDs.
 		{"configId": "model", "value": "not-advertised"},
 		{"configId": reasoningEffortConfigID, "value": "invalid"},
@@ -211,6 +212,10 @@ func TestACPConfigOptionsFollowLegacyAndAgentModeChanges(t *testing.T) {
 	var created SessionNewResult
 	if err := json.Unmarshal(mustCall(t, client, MethodSessionNew, SessionNewParams{Cwd: t.TempDir()}), &created); err != nil {
 		t.Fatal(err)
+	}
+	options := setACPConfig(t, client, created.SessionID, "mode", "bot")
+	if got := findConfigOption(t, options, "mode").CurrentValue; got != "bot" {
+		t.Fatalf("unexpected Bot configuration: %s", got)
 	}
 	mustCall(t, client, MethodSessionSetMode, SessionSetModeParams{SessionID: created.SessionID, ModeID: "ultrl"})
 	waitForConfigMode(t, client, "ultra")

@@ -14,11 +14,17 @@ import (
 // TerminalCreateParams follows ACP v1. Bash is passed as a program plus argv,
 // never as a command string requiring a second layer of client-side shell parsing.
 type TerminalCreateParams struct {
-	SessionID       string   `json:"sessionId"`
-	Command         string   `json:"command"`
-	Args            []string `json:"args,omitempty"`
-	Cwd             string   `json:"cwd,omitempty"`
-	OutputByteLimit int      `json:"outputByteLimit,omitempty"`
+	Env             []terminalEnvVar `json:"env,omitempty"`
+	SessionID       string           `json:"sessionId"`
+	Command         string           `json:"command"`
+	Args            []string         `json:"args,omitempty"`
+	Cwd             string           `json:"cwd,omitempty"`
+	OutputByteLimit int              `json:"outputByteLimit,omitempty"`
+}
+
+type terminalEnvVar struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 type TerminalCreateResult struct {
@@ -71,6 +77,8 @@ func (r *clientTerminalRunner) Run(ctx context.Context, uctx *tool.UseContext, c
 
 	created, createErr := r.create(ctx, TerminalCreateParams{
 		SessionID: r.session.id, Command: command, Args: args, Cwd: cwd, OutputByteLimit: tool.MaxOutputLength,
+		// PTYs enable interactive pagers even though the agent cannot press keys.
+		Env: []terminalEnvVar{{"GIT_PAGER", "cat"}, {"PAGER", "cat"}},
 	})
 	if createErr != nil {
 		return tool.ErrorResult(fmt.Sprintf("%s: %v (command not retried locally)", MethodTerminalCreate, createErr)), nil
@@ -91,9 +99,10 @@ func (r *clientTerminalRunner) Run(ctx context.Context, uctx *tool.UseContext, c
 	r.server.attachTerminal(r.session, uctx, created.TerminalID)
 
 	var status TerminalExitStatus
+	var output TerminalOutputResult
 	waitErr := ctx.Err()
 	if waitErr == nil {
-		waitErr = r.server.conn.Call(ctx, MethodTerminalWaitForExit, params, &status)
+		status, output, waitErr = r.waitForExit(ctx, params)
 	}
 	if waitErr != nil {
 		// Cancellation/errors do not transfer ownership of this process to the
@@ -103,8 +112,10 @@ func (r *clientTerminalRunner) Run(ctx context.Context, uctx *tool.UseContext, c
 			waitErr = fmt.Errorf("%w; terminal/kill failed: %v", waitErr, killErr)
 		}
 	}
-	var output TerminalOutputResult
-	outputErr := r.cleanupCall(ctx, MethodTerminalOutput, params, &output)
+	var outputErr error
+	if output.ExitStatus == nil {
+		outputErr = r.cleanupCall(ctx, MethodTerminalOutput, params, &output)
+	}
 	if output.ExitStatus != nil {
 		status = *output.ExitStatus
 	}
@@ -137,6 +148,41 @@ func (r *clientTerminalRunner) Run(ctx context.Context, uctx *tool.UseContext, c
 		text += "\n[Terminal output truncated by client]"
 	}
 	return commandResult(text, exitCode, executionErr), nil
+}
+
+// Some clients expose the final status in terminal/output but miss the
+// wait_for_exit reply. Keep one wait outstanding and back off status checks
+// for long commands. Partial output alone never implies completion.
+func (r *clientTerminalRunner) waitForExit(ctx context.Context, params TerminalParams) (TerminalExitStatus, TerminalOutputResult, error) {
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var status TerminalExitStatus
+	done := make(chan error, 1)
+	go func() {
+		done <- r.server.conn.Call(waitCtx, MethodTerminalWaitForExit, params, &status)
+		cancel()
+	}()
+	delay := time.Second
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-done:
+			return status, TerminalOutputResult{}, err
+		case <-timer.C:
+			probe, stop := context.WithTimeout(waitCtx, terminalRequestTimeout)
+			var output TerminalOutputResult
+			err := r.server.conn.Call(probe, MethodTerminalOutput, params, &output)
+			stop()
+			if exit := output.ExitStatus; err == nil && exit != nil && (exit.ExitCode != nil || (exit.Signal != nil && *exit.Signal != "")) {
+				cancel()
+				<-done
+				return *exit, output, nil
+			}
+			delay = min(delay*2, 10*time.Second)
+			timer.Reset(delay)
+		}
+	}
 }
 
 // create lets prompt cancellation return promptly, but retains the in-flight

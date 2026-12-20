@@ -16,6 +16,11 @@ func (t *subagentTool) applyRole(ctx context.Context, uctx *UseContext, params *
 		if err != nil {
 			return err
 		}
+		if botMain(uctx) {
+			if group, _ := taskHostSwarm(ctx, uctx); group != "" && group != record.Config.SwarmID {
+				return fmt.Errorf("cannot resume an agent outside the host /swarm group")
+			}
+		}
 		if params.AgentType != "" && params.AgentType != record.Config.AgentType {
 			return fmt.Errorf("agent_type cannot change on resume: %s", record.Config.AgentType)
 		}

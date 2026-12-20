@@ -110,6 +110,38 @@ func TestMessagesSiblingAuthorizationIdempotenceAndCancelledRuns(t *testing.T) {
 	}
 }
 
+func TestMessageIsolationIndependentOfWorkspace(t *testing.T) {
+	c := messageTestCoordinator(t)
+	project := t.TempDir()
+	shared := messageTestConfig("shared", project)
+	shared.SwarmID, shared.WorkspaceMode = "group", WorkspaceShared
+	private := messageTestConfig("private", project)
+	private.SwarmID, private.WorkspaceMode = "group", WorkspaceEmpty
+	other := messageTestConfig("other", project)
+	other.SwarmID, other.WorkspaceMode = "other", WorkspaceShared
+	standalone := messageTestConfig("standalone", project)
+	standalone.WorkspaceMode = WorkspaceEmpty
+	for _, cfg := range []AgentConfig{shared, private, other, standalone} {
+		spawnMessageAgent(t, c, cfg)
+	}
+	scope := messageChildScope(shared)
+	if _, err := c.SendMessage(t.Context(), scope, SendMessageRequest{AgentID: private.ID, Message: "same group"}); err != nil {
+		t.Fatal(err)
+	}
+	if history, err := c.MessageHistory(t.Context(), scope, private.ID); err != nil || len(history) != 1 {
+		t.Fatalf("same-group history=%v err=%v", history, err)
+	}
+	for _, recipient := range []AgentConfig{other, standalone} {
+		scope.SwarmID = recipient.SwarmID // Forged caller metadata must not change sender identity.
+		if _, err := c.SendMessage(t.Context(), scope, SendMessageRequest{AgentID: recipient.ID, Message: "cross group"}); err == nil {
+			t.Fatalf("cross-group message accepted for %s", recipient.ID)
+		}
+		if _, err := c.MessageHistory(t.Context(), scope, recipient.ID); err == nil {
+			t.Fatalf("cross-group history allowed for %s", recipient.ID)
+		}
+	}
+}
+
 func TestMessagesSwarmIsolationAndInheritedCreationRoot(t *testing.T) {
 	c := messageTestCoordinator(t)
 	project := t.TempDir()
@@ -189,8 +221,15 @@ func TestMessagesParentMailboxUsesExactSessionAndSingleWake(t *testing.T) {
 }
 
 func TestMessagesIdleResumePreservesConversationIdentityAndCeiling(t *testing.T) {
+	for _, mode := range []WorkspaceMode{WorkspaceShared, WorkspaceEmpty} {
+		t.Run(string(mode), func(t *testing.T) { testIdleMessageResume(t, mode) })
+	}
+}
+
+func testIdleMessageResume(t *testing.T, mode WorkspaceMode) {
 	project := t.TempDir()
 	cfg := messageTestConfig("idle-child", project)
+	cfg.WorkspaceMode = mode
 	cfg.AllowedTools = []string{"View"}
 	var c *Coordinator
 	var runs atomic.Int32
@@ -221,9 +260,11 @@ func TestMessagesIdleResumePreservesConversationIdentityAndCeiling(t *testing.T)
 		return AgentResult{Output: "received"}
 	}})
 	defer c.Close()
+	c.SetWorkspacePreparer(NewLocalWorkspacePreparer(t.TempDir()))
 	spawnMessageAgent(t, c, cfg)
-	if _, err := c.WaitRun(t.Context(), cfg.ID, cfg.RunID); err != nil {
-		t.Fatal(err)
+	created := workspaceRecord(t, c, cfg.ID, project).Config
+	if (created.WorkDir == project) != (mode == WorkspaceShared) {
+		t.Fatalf("incorrect initial directory: %s", created.WorkDir)
 	}
 	if _, err := c.SendMessage(t.Context(), messageMainScope(project), SendMessageRequest{AgentID: cfg.ID, Message: "continue"}); err != nil {
 		t.Fatal(err)
@@ -233,12 +274,18 @@ func TestMessagesIdleResumePreservesConversationIdentityAndCeiling(t *testing.T)
 		original.ParentID = "forged"
 		original.ParentSessionID = "forged"
 		original.WorkDir = "forged"
+		original.ProjectDir = "forged"
+		original.SwarmID = "forged"
+		original.WorkspaceMode = WorkspaceWorktree
 		original.AllowedTools = []string{"Write"}
 		return original, nil
 	})
 	select {
 	case got := <-resumed:
-		if got.ID != cfg.ID || got.ParentID != cfg.ParentID || got.ParentSessionID != cfg.ParentSessionID || got.WorkDir != cfg.WorkDir || got.RunID == cfg.RunID || got.RunID == "" || !got.Detached || len(got.AllowedTools) != 1 || got.AllowedTools[0] != "__no_tools__" {
+		if got.WorkDir != created.WorkDir || got.ProjectWorkDir() != project || got.SwarmID != "" || got.WorkspaceMode != mode {
+			t.Fatalf("resume changed workspace or group: %+v", got)
+		}
+		if got.ID != cfg.ID || got.ParentID != cfg.ParentID || got.ParentSessionID != cfg.ParentSessionID || got.RunID == cfg.RunID || got.RunID == "" || !got.Detached || len(got.AllowedTools) != 1 || got.AllowedTools[0] != "__no_tools__" {
 			t.Fatalf("resume escalated or reassigned identity: %+v", got)
 		}
 		if result, err := c.WaitRun(t.Context(), got.ID, got.RunID); err != nil || result.Error != "" {

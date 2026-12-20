@@ -29,6 +29,8 @@ func NewDiskArchive(reader io.ReaderAt) *DiskArchive {
 // A disk entry holds the open snapshot, not its path: replacing or deleting the
 // session must not change evidence retained by a clone or a child fork.
 type diskEntry struct {
+	snapshotRef  string
+	snapshot     bool
 	archive      *DiskArchive
 	offset, size int64
 	// Protected by archive.mu; published ranges never change.
@@ -39,6 +41,44 @@ type diskEntry struct {
 // Entry retains one validated JSON entry without decoding its SDK payload.
 func (a *DiskArchive) Entry(ref string, offset, size int64) Entry {
 	return Entry{Ref: ref, disk: &diskEntry{archive: a, offset: offset, size: size}}
+}
+
+// SnapshotEntry is for ranges already validated by the session JSON scanner.
+// The immutable open file remains the source even after a checkpoint rename.
+func (a *DiskArchive) SnapshotEntry(ref string, offset, size int64) Entry {
+	entry := a.Entry(ref, offset, size)
+	entry.disk.snapshot = true
+	entry.disk.snapshotRef = ref
+	return entry
+}
+
+// WriteSnapshotJSON preserves unchanged cold entries verbatim. Fork hashes
+// and renamed references still use the canonical SDK encoding.
+func (e Entry) WriteSnapshotJSON(w io.Writer, scratch []byte) error {
+	d := e.disk
+	if d == nil || !d.snapshot || d.snapshotRef != e.Ref || len(scratch) == 0 {
+		return e.WriteJSON(w, scratch)
+	}
+	for pos, left := d.offset, d.size; left > 0; {
+		chunk := scratch[:min(int64(len(scratch)), left)]
+		n, err := d.archive.reader.ReadAt(chunk, pos)
+		if n != len(chunk) {
+			if err == nil || err == io.EOF {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		written, err := w.Write(chunk)
+		if err != nil {
+			return err
+		}
+		if written != n {
+			return io.ErrShortWrite
+		}
+		pos += int64(n)
+		left -= int64(n)
+	}
+	return nil
 }
 
 // DiskEntry retains a standalone entry. Use a shared DiskArchive for entries

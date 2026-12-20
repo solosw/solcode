@@ -18,15 +18,8 @@ func TestBuiltinRoles(t *testing.T) {
 		if err != nil || role.Description == "" || role.Instructions == "" || !IsBuiltinType(name) {
 			t.Fatalf("role %s: %+v %v", name, role, err)
 		}
-		if name != "worker" {
-			if len(role.AllowedTools) == 0 {
-				t.Fatalf("%s is unrestricted", name)
-			}
-			for _, tool := range role.AllowedTools {
-				if tool == "Bash" || tool == "Write" || tool == "Task" {
-					t.Fatalf("%s permits %s", name, tool)
-				}
-			}
+		if got := (AgentConfig{AgentType: name}).ReadOnlyRole(); got != (name != "worker") {
+			t.Fatalf("role %s read-only = %t", name, got)
 		}
 	}
 }

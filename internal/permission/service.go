@@ -32,9 +32,6 @@ func NewService(mode Mode) *Service {
 
 func NewServiceWithConfig(cfg Config) *Service {
 	mode := NormalizeMode(cfg.Mode)
-	if mode == "" {
-		mode = ModeAuto
-	}
 	service := &Service{
 		mode:            mode,
 		bypassSubagents: cfg.BypassSubagents,
@@ -50,7 +47,7 @@ func NewServiceWithConfig(cfg Config) *Service {
 
 func (s *Service) Mode() Mode {
 	if s == nil {
-		return ModeAuto
+		return ModeConfirm
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -64,7 +61,7 @@ func (s *Service) DelegationEnabled() bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.mode == ModeUltra || (s.mode == ModeBypass && s.bypassSubagents)
+	return s.mode == ModeBot || s.mode == ModeUltra || (s.mode == ModeBypass && s.bypassSubagents)
 }
 
 // SetBypassSubagents applies the setting without resetting session approvals or mode.
@@ -121,7 +118,29 @@ func (s *Service) DenyTool(name string) {
 	delete(s.allowedTools, name)
 }
 
+// BotToolVisible is also enforced at dispatch, including for tools called by name.
+func BotToolVisible(name string, child bool) bool {
+	if !child {
+		switch name {
+		case tool.TaskToolName, tool.ReplyChildToolName, tool.AskUserToolName, tool.TodoWriteToolName,
+			tool.ACPStatusToolName, tool.CompressToolName, tool.DecompressToolName, tool.SearchContextToolName, tool.WriteMemoryToolName:
+			return true
+		}
+		return false
+	}
+	switch name {
+	case tool.AskUserToolName, tool.ModeSwitchToolName, tool.EventToolName, tool.ReplyChildToolName, tool.SubagentToolName:
+		return false
+	}
+	return true
+}
+
 func (s *Service) Check(t tool.Tool, input json.RawMessage) Decision {
+	return s.CheckForAgent(t, input, false)
+}
+
+// CheckForAgent takes the caller identity from the executor, never tool input.
+func (s *Service) CheckForAgent(t tool.Tool, input json.RawMessage, child bool) Decision {
 	if t == nil {
 		return Decision{Allowed: false, Reason: "tool is nil"}
 	}
@@ -138,10 +157,23 @@ func (s *Service) Check(t tool.Tool, input json.RawMessage) Decision {
 	askFn := s.askFn
 	s.mu.RUnlock()
 
+	if denied {
+		return Decision{Allowed: false, Reason: fmt.Sprintf("tool denied for session: %s", t.Name())}
+	}
+	if mode == ModeBot {
+		if !BotToolVisible(t.Name(), child) {
+			return Decision{Reason: fmt.Sprintf("%s is unavailable to this agent in bot mode", t.Name())}
+		}
+		if child && t.Name() == tool.TaskToolName && !tool.TaskMessageCall(input) {
+			return Decision{Reason: "Bot children can use Task only for messaging"}
+		}
+		return Decision{Allowed: true}
+	}
+
 	// A tool allowlist cannot override the delegation mode/setting gate.
 	if (t.Name() == tool.TaskToolName && !tool.TaskMessageCall(input)) || t.Name() == tool.SubagentToolName {
 		if mode != ModeUltra && mode != ModeBypass {
-			return Decision{Allowed: false, Reason: "Task and sub-agents require bypass (built-in roles) or ultra mode"}
+			return Decision{Allowed: false, Reason: "Task and sub-agents require bypass (built-in roles), bot or ultra mode"}
 		}
 		if mode == ModeBypass {
 			if !bypassSubagents {
@@ -151,9 +183,6 @@ func (s *Service) Check(t tool.Tool, input json.RawMessage) Decision {
 				return Decision{Allowed: false, Reason: err.Error()}
 			}
 		}
-	}
-	if denied {
-		return Decision{Allowed: false, Reason: fmt.Sprintf("tool denied for session: %s", t.Name())}
 	}
 	// Plan restrictions precede prior session approvals and configured allowlists.
 	// Bash is an explicit exception, not a read-only classification. Batch children
@@ -190,7 +219,7 @@ func (s *Service) Check(t tool.Tool, input json.RawMessage) Decision {
 			return Decision{Allowed: false, Reason: fmt.Sprintf("user denied tool: %s", t.Name())}
 		}
 		return defaultDecision(t, input)
-	case ModeAuto, ModeDefault:
+	case ModeConfirm:
 		if t.IsDestructive(input) {
 			if askFn != nil {
 				description := buildPermissionDescription(t, input)

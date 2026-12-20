@@ -98,6 +98,29 @@ func (w *archiveFailWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func TestSnapshotEntryStreaming(t *testing.T) {
+	raw := `{"ref":"m1","message":{"role":"user","content":[{"text":"hello","type":"text"}]}}`
+	a := NewDiskArchive(strings.NewReader(" " + raw + " "))
+	entry := a.SnapshotEntry("m1", 1, int64(len(raw)))
+	var buf bytes.Buffer
+	scratch := make([]byte, 7)
+	if err := entry.WriteSnapshotJSON(&buf, scratch); err != nil || buf.String() != raw || a.cache != nil {
+		t.Fatalf("copied %q: %v", buf.String(), err)
+	}
+	if err := a.SnapshotEntry("m1", 1, int64(len(raw)+2)).WriteSnapshotJSON(io.Discard, scratch); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncation: %v", err)
+	}
+	entry.Ref = "m2"
+	buf.Reset()
+	expected, err := entry.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := entry.WriteSnapshotJSON(&buf, scratch); err != nil || !bytes.Equal(bytes.TrimSpace(buf.Bytes()), expected) {
+		t.Fatalf("renamed %q: %v", buf.String(), err)
+	}
+}
+
 func TestDiskEntryCacheFailures(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("anonymous cache is Unix-specific")

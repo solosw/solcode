@@ -604,9 +604,9 @@ func Default() Config {
 		Thinking:         true,
 		ThinkingText:     false,
 		Effort:           "high",
-		PermissionMode:   permission.ModeAuto,
+		PermissionMode:   permission.ModeBot,
 		Permissions: permission.Config{
-			Mode: permission.ModeAuto,
+			Mode: permission.ModeBot,
 		},
 		TUI: TUIConfig{
 			Theme:      "dark",

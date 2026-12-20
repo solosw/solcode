@@ -20,7 +20,7 @@ func TestPlanModeOverridesToolAllowlists(t *testing.T) {
 			{tool.NewBatchTool(), json.RawMessage(`{"operations":[{"tool":"Write","input":{"path":"a.txt","content":"x"}}]}`)},
 		} {
 			t.Run(source+"/"+tc.tool.Name(), func(t *testing.T) {
-				cfg := Config{Mode: ModeAuto}
+				cfg := Config{Mode: ModeConfirm}
 				if source == "config" {
 					cfg.Allow = []string{tc.tool.Name()}
 				}
@@ -35,7 +35,7 @@ func TestPlanModeOverridesToolAllowlists(t *testing.T) {
 				if d := svc.Check(tc.tool, tc.input); d.Allowed || !strings.Contains(d.Reason, "plan mode") {
 					t.Fatalf("allowlist bypassed plan: %+v", d)
 				}
-				svc.SetMode(ModeAuto)
+				svc.SetMode(ModeConfirm)
 				if d := svc.Check(tc.tool, tc.input); !d.Allowed {
 					t.Fatalf("leaving plan should preserve allowlist: %+v", d)
 				}

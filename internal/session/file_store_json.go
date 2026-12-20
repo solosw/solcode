@@ -55,7 +55,7 @@ func writeCompressionJSON(w io.Writer, state *contextcompression.State) error {
 					return err
 				}
 			}
-			if err := state.Sources[i].WriteJSON(w, scratch); err != nil {
+			if err := state.Sources[i].WriteSnapshotJSON(w, scratch); err != nil {
 				return err
 			}
 		}

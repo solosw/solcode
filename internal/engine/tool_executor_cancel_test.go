@@ -25,7 +25,7 @@ func TestExecuteDoesNotInvokeAfterCanceledApproval(t *testing.T) {
 			invoked, started, captured, asked := false, false, false, false
 			reg := tool.NewRegistry()
 			reg.Register(fingerprintBashTool{mutate: func(string) error { invoked = true; return nil }})
-			permissions := permission.NewService(permission.ModeAuto)
+			permissions := permission.NewService(permission.ModeConfirm)
 			permissions.SetAskFunc(func(string, string) bool {
 				asked = true
 				cancel()

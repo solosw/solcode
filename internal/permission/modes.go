@@ -5,8 +5,11 @@ import "strings"
 type Mode string
 
 const (
-	ModeDefault     Mode = "default"
-	ModeAuto        Mode = "auto"
+	ModeDefault Mode = "default"
+	ModeBot     Mode = "bot"
+	// ModeConfirm is the conservative policy for unattended event runs.
+	// It is not a selectable session mode.
+	ModeConfirm     Mode = "confirm"
 	ModeAcceptEdits Mode = "accept_edits"
 	ModeBypass      Mode = "bypass"
 	ModePlan        Mode = "plan"
@@ -18,8 +21,8 @@ const (
 
 func NormalizeMode(mode Mode) Mode {
 	switch strings.TrimSpace(strings.ToLower(string(mode))) {
-	case "", string(ModeDefault), string(ModeAuto):
-		return ModeAuto
+	case "", string(ModeDefault), "auto", string(ModeBot):
+		return ModeBot
 	case string(ModeAcceptEdits), "acceptedits":
 		return ModeAcceptEdits
 	case string(ModeBypass), "yolo":
@@ -45,7 +48,7 @@ type ModeInfo struct {
 
 func AvailableModes() []ModeInfo {
 	return []ModeInfo{
-		{ModeAuto, "Auto", "Ask before destructive tools"},
+		{ModeBot, "Bot", "Delegate work to sub-agents without approval prompts. The main agent coordinates, asks questions and manages progress, context and memory."},
 		{ModeAcceptEdits, "Accept edits", "Auto-approve file edits; ask for other destructive tools"},
 		{ModeBypass, "Bypass", "Skip permission prompts; sub-agents disabled by default (optional explorer, worker, reviewer)"},
 		{ModePlan, "Plan", "Read-only tools, Bash, and planning tools; no AskUser, Task, or sub-agents"},

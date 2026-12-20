@@ -17,6 +17,9 @@ var taskRetryDelay = 10 * time.Second
 const taskMaxRetries = 5
 
 type TaskParams struct {
+	Swarm     *bool   `json:"swarm,omitempty"`
+	Workspace *string `json:"workspace,omitempty"`
+
 	AgentType               string `json:"agent_type,omitempty"`
 	Action                  string `json:"action,omitempty"`
 	Message                 string `json:"message,omitempty"`
@@ -43,6 +46,9 @@ type TaskParams struct {
 }
 
 type TaskItem struct {
+	Swarm     *bool   `json:"swarm,omitempty"`
+	Workspace *string `json:"workspace,omitempty"`
+
 	AgentType               string `json:"agent_type,omitempty"`
 	AgentID                 string `json:"agent_id,omitempty"`
 	ForkContext             string `json:"fork_context,omitempty"`
@@ -56,6 +62,9 @@ type TaskItem struct {
 	Difficulty   string   `json:"difficulty,omitempty"`
 	Model        string   `json:"model,omitempty"`
 	DependsOn    []string `json:"depends_on,omitempty"`
+
+	swarmID       string
+	workspaceMode agent.WorkspaceMode
 }
 
 type taskTool struct {
@@ -79,22 +88,27 @@ func NewTaskToolWithSubagent(subagent Tool) Tool {
 
 func (t *taskTool) Name() string { return TaskToolName }
 func (t *taskTool) Description() string {
-	return `Manages reusable sub-agents. Explicit spawn/resume submit one run asynchronously and return agent_id/run_id after durable start, not its result. Use wait when the next step depends on that result; otherwise continue independent work. Available in bypass for explorer/worker/reviewer only when permissions.bypass_subagents is enabled (default false), and in ultra for configured custom roles too.
+	return `Manages reusable sub-agents. Explicit spawn/resume submit one run asynchronously and return agent_id/run_id after durable start, not its result. Use wait when the next step depends on that result; otherwise continue independent work. Available in Bot and ultra, and for explorer/worker/reviewer in bypass when permissions.bypass_subagents is enabled.
+Only the Bot main agent can set swarm and workspace when creating children via spawn or run. Children share the project outside a swarm by default. swarm=true joins this turn's group. Select workspace independently with shared (project), empty (private empty directory), or git (private Git worktree). With swarm=true and no workspace, Git projects get worktrees and other projects get empty directories. Task graph items override top-level defaults. An explicit /swarm fixes the host group and workspace policy. The host assigns directories and group IDs. Resume preserves both. Use status to locate private work and delegate integration to a shared worker when allowed.
 action=send queues a durable direct message to agent_id; a child may use agent_id=parent. Sender identity is supplied by the host. Same-project siblings from the same creation parent/session can communicate; swarm messages remain inside their group. message_id makes identical retries idempotent. A running recipient reads messages at its next model boundary; an idle recipient resumes its saved conversation through the host scheduler. Sending is not task completion. Use history_kind=mailbox for envelopes and receipts; history_kind=messages remains the model transcript.
 spawn/resume are asynchronous even when host background scheduling is disabled; run_in_background is not needed. A child continues after the submitting tool returns or its parent finishes a normal turn, until it finishes, is explicitly cancelled, or the app closes. While children run, the host parks the parent and wakes its single model loop on child questions or completion (no model polling). Children use AskParent for missing information; answer with ReplyChild. Task action=questions lists your pending requests. wait also returns promptly for a pending parent question so you can answer before waiting again. Do not poll, relaunch the run, or assume success from its submission receipt. wait accepts agent_id, optional run_id and timeout_ms (default 30000, max 300000); expiry only stops waiting, not the child.
 For compatibility, omitted action or action=run waits for results and supports a single prompt or tasks with dependency edges. Use this run/task-graph path for depends_on; spawn/resume do not accept tasks. Only the legacy run/task-graph path uses host background yielding (run_in_background=true or the configured foreground interval). Independent tasks run in parallel; dependency chains run serially by level. Models are selected only by user configuration (subagents.model or role TOML), not by tool arguments.
 agent_type selects a role (default worker for new agents); agent_id identifies one independent persistent instance. Multiple instances can share a role. Use action=spawn to create a reusable child, or action=resume with agent_id to continue it. Children are shared by sessions in the same project working directory (including across restarts when session persistence is enabled). For compatibility, omitted action or action=run creates a child without agent_id and resumes one with agent_id. Task results include agent_id and run_id. A busy, archived, foreign or unknown id is an error, never a replacement agent. Use action=list/status/history/wait/cancel/archive/questions to manage children without launching a model request. fork_context=full (default), none, last_n, or working_set only applies at creation. Full inherits completed parent context; above 80% of child capacity it is windowed to about 40%, preserving tool exchanges; existing agent history is always reused. Current permissions apply on resume, and allowed_tools can narrow but never expand the original ceiling. After a crash with unconfirmed tool outcomes, inspect history and reconcile external state before explicitly acknowledging the interruption.
-Explicit spawn/resume return one fixed run_id per submission, with failures exposed through wait/status/notifications for an explicit follow-up. Legacy run/task-graph leaves run through the internal Subagent tool, including safe pre-tool retries. Give each sub-agent a self-contained prompt with paths, constraints, and the expected return. Do not use Task for a single cheap file read you can do with View/Grep operations in BatchTool.
+Explicit spawn/resume return one fixed run_id per submission, with failures exposed through wait/status/notifications for an explicit follow-up. Legacy run/task-graph leaves run through the internal Subagent tool, including safe pre-tool retries. Give each sub-agent a self-contained prompt with paths, constraints, and the expected return. In Bot mode delegate all project work, including reads, to children. In other modes prefer BatchTool for a single cheap file read.
 
-allowed_tools is a RUNTIME permission on the child executor only. It does not
-change the tools schema sent to the model: every agent (main and sub) shares
-the same core tools prefix for prompt-cache stability. Disallowed tools still
-appear in the schema but fail at invoke time if called. For BatchTool operations, list permitted child tool names (e.g. View/Grep) in allowed_tools; BatchTool alone does not authorize its children.`
+allowed_tools limits child execution at runtime. Disallowed tools may still appear in the schema. For BatchTool operations, list permitted child tool names (e.g. View/Grep) in allowed_tools; BatchTool alone does not authorize its children.`
 }
+
+func taskSchemaProperties(properties map[string]any) map[string]any {
+	properties["swarm"] = map[string]any{"type": "boolean", "description": "Bot main only, new children only. Join this turn's swarm group (default false). Items may override the graph default."}
+	properties["workspace"] = map[string]any{"type": "string", "enum": []string{"shared", "empty", "git"}, "description": "Bot main only, new children only. Shared project, private empty directory, or private Git worktree. Defaults to shared outside swarm and automatic Git/empty in swarm."}
+	return agentReuseSchema(properties)
+}
+
 func (t *taskTool) InputSchema() map[string]any {
 	taskSchema := map[string]any{
 		"type": "object",
-		"properties": agentReuseSchema(map[string]any{
+		"properties": taskSchemaProperties(map[string]any{
 			"id":            map[string]any{"type": "string", "description": "Stable task id used by dependencies"},
 			"description":   map[string]any{"type": "string", "description": "Short label for this task"},
 			"prompt":        map[string]any{"type": "string", "description": "Detailed prompt for this sub-agent"},
@@ -105,7 +119,7 @@ func (t *taskTool) InputSchema() map[string]any {
 	}
 	return map[string]any{
 		"type": "object",
-		"properties": agentReuseSchema(map[string]any{
+		"properties": taskSchemaProperties(map[string]any{
 			"action":            map[string]any{"type": "string", "enum": []string{"spawn", "resume", "run", "list", "status", "history", "wait", "cancel", "archive", "questions", "send"}, "description": "spawn asynchronously creates one child; resume asynchronously starts a new run on agent_id. Both return immediately after durable start. wait explicitly waits for a bounded duration without cancelling on timeout. Default/legacy run waits for results and infers creation/resumption from agent_id; use run for tasks/dependency graphs. list shows all children in the current project working directory, across sessions. questions lists pending AskParent requests for the owning parent session. Management actions do not call a model."},
 			"message":           map[string]any{"type": "string", "description": "Text for action=send, maximum 64000 bytes. Queued durably; acceptance is not task completion."},
 			"message_id":        map[string]any{"type": "string", "description": "Optional idempotency id for send. Omit for a host-generated id; an identical retry returns the original receipt."},
@@ -140,6 +154,9 @@ func (t *taskTool) Invoke(ctx context.Context, uctx *UseContext, input json.RawM
 		if err := CheckBypassAgentTypes(input); err != nil {
 			return ErrorResult(err.Error()), nil
 		}
+	}
+	if err := validateTaskPlacement(uctx, input, params.Action); err != nil {
+		return ErrorResult(err.Error()), nil
 	}
 	params.AgentID = strings.TrimSpace(params.AgentID)
 	switch params.Action {
@@ -178,11 +195,14 @@ func (t *taskTool) Invoke(ctx context.Context, uctx *UseContext, input json.RawM
 		}
 	}
 
+	if err := prepareTaskWorkspaces(ctx, uctx, tasks, params); err != nil {
+		return ErrorResult(err.Error()), nil
+	}
 	if params.FastModel == "" && uctx != nil {
 		params.FastModel = uctx.FastModel
 	}
 	if params.Action == "spawn" || params.Action == "resume" {
-		return t.submit(ctx, uctx, taskSubagentParams(tasks[0], params.FastModel))
+		return t.submit(ctx, tasks[0].useContext(uctx), taskSubagentParams(tasks[0], params.FastModel))
 	}
 	results, err := t.runTaskGraph(ctx, uctx, tasks, params)
 	if err != nil {
@@ -363,7 +383,7 @@ func (t *taskTool) runOneTask(ctx context.Context, uctx *UseContext, task TaskIt
 	if err != nil {
 		return taskRunResult{}, fmt.Errorf("task %s: encode subagent params: %w", task.ID, err)
 	}
-	return t.invokeSubagent(ctx, uctx, task, payload)
+	return t.invokeSubagent(ctx, task.useContext(uctx), task, payload)
 }
 
 func taskSubagentParams(task TaskItem, fastModel string) SubagentParams {

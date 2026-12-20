@@ -170,6 +170,38 @@ func TestBashActivityTitles(t *testing.T) {
 	}
 }
 
+func TestACPTerminalPartialOutputStillWaits(t *testing.T) {
+	client, sess := newTerminalSession(t)
+	fake := startTerminalFake(t, client, terminalFakeOptions{holdWait: true, output: TerminalOutputResult{Output: "partial"}})
+	done := make(chan *tool.ContentBlock, 1)
+	go func() {
+		result, _ := tool.NewBashTool().Invoke(t.Context(), &tool.UseContext{WorkDir: sess.workDir, TerminalRunner: client.server.terminalRunner(sess, true)}, json.RawMessage(`{"command":"echo partial","timeout":5000}`))
+		done <- result
+	}()
+	var wait jsonrpcMessage
+	select {
+	case wait = <-fake.waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing terminal wait")
+	}
+	waitFor(t, func() bool { return len(fake.methods()) >= 3 })
+	if err := client.conn.Reply(wait.ID, terminalZeroStatus()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-done:
+		if result == nil || result.IsError || result.Text != "partial" {
+			t.Fatalf("result=%+v", result)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not resume")
+	}
+	want := []string{MethodTerminalCreate, MethodTerminalWaitForExit, MethodTerminalOutput, MethodTerminalOutput, MethodTerminalRelease}
+	if !reflect.DeepEqual(fake.methods(), want) {
+		t.Fatalf("methods=%v", fake.methods())
+	}
+}
+
 func TestACPTerminalLifecycleAndCard(t *testing.T) {
 	client, sess := newTerminalSession(t)
 	fake := startTerminalFake(t, client, terminalFakeOptions{status: terminalZeroStatus(), output: TerminalOutputResult{Output: "client result"}})
@@ -188,6 +220,13 @@ func TestACPTerminalLifecycleAndCard(t *testing.T) {
 	var create TerminalCreateParams
 	if err := json.Unmarshal(calls[0].Params, &create); err != nil {
 		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for _, v := range create.Env {
+		env[v.Name] = v.Value
+	}
+	if env["GIT_PAGER"] != "cat" || env["PAGER"] != "cat" {
+		t.Errorf("interactive pager possible: %v", env)
 	}
 	if create.SessionID != sess.id || create.Cwd != sess.workDir || create.Command == "" || create.OutputByteLimit != tool.MaxOutputLength || len(create.Args) != 2 || create.Args[1] != "echo hi && echo bye" {
 		t.Fatalf("create=%+v", create)
@@ -386,14 +425,16 @@ func TestACPTerminalCardRoutingAndBatchReferences(t *testing.T) {
 // Also verify that feature reload/model switches retain the negotiated runner.
 func TestACPTerminalPromptIntegration(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		terminal bool
-		batch    bool
-		reload   bool
-		cancel   bool
+		name        string
+		terminal    bool
+		batch       bool
+		reload      bool
+		cancel      bool
+		missingWait bool
 	}{
 		{name: "Bash", terminal: true},
 		{name: "BatchTool", terminal: true, batch: true},
+		{name: "BatchTool missing wait reply", terminal: true, batch: true, missingWait: true},
 		{name: "reload and model switch", terminal: true, reload: true},
 		{name: "local fallback"},
 		{name: "session cancel", terminal: true, cancel: true},
@@ -437,7 +478,12 @@ func TestACPTerminalPromptIntegration(t *testing.T) {
 				cfg.PermissionMode = permission.ModeBypass
 				return cfg
 			}, nil)
-			fake := startTerminalFake(t, client, terminalFakeOptions{holdWait: tc.cancel, status: terminalZeroStatus(), output: TerminalOutputResult{Output: "client-terminal-output"}})
+			output := TerminalOutputResult{Output: "client-terminal-output"}
+			if tc.missingWait {
+				status := terminalZeroStatus()
+				output.ExitStatus = &status
+			}
+			fake := startTerminalFake(t, client, terminalFakeOptions{holdWait: tc.cancel || tc.missingWait, status: terminalZeroStatus(), output: output})
 			mustCall(t, client, MethodInitialize, InitializeParams{ProtocolVersion: 1, ClientCapabilities: ClientCapabilities{Terminal: tc.terminal}})
 			var created SessionNewResult
 			if err := json.Unmarshal(mustCall(t, client, MethodSessionNew, SessionNewParams{Cwd: t.TempDir()}), &created); err != nil {
@@ -486,6 +532,9 @@ func TestACPTerminalPromptIntegration(t *testing.T) {
 			}
 			creates, releases := 0, 0
 			for _, method := range fake.methods() {
+				if method == MethodTerminalKill {
+					t.Fatal("killed completed terminal")
+				}
 				if method == MethodTerminalCreate {
 					creates++
 				}

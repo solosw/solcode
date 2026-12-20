@@ -37,7 +37,7 @@ func TestDoneMemorySessionSnapshot(t *testing.T) {
 		}
 		return &sdk.Message{Role: "assistant", StopReason: "end_turn", Content: []sdk.ContentBlockUnion{{Type: "text", Text: "visible"}}}, nil
 	})
-	e := engine.NewEngine(engine.Config{Client: client, Tools: tool.NewRegistry(), Permissions: permission.NewService(permission.ModeAuto)})
+	e := engine.NewEngine(engine.Config{Client: client, Tools: tool.NewRegistry(), Permissions: permission.NewService(permission.ModeBot)})
 	ctx := a.withDoneMemory(t.Context(), current)
 	result := e.RunWithHistory(ctx, engine.RunRequest{AgentConfig: agent.AgentConfig{ID: "s", WorkDir: dir, Prompt: "start", MaxTurns: 1}, SessionID: "s"})
 	if result.AgentResult.Error != "" {

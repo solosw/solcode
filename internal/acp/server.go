@@ -65,28 +65,30 @@ type Server struct {
 }
 
 type acpSession struct {
-	id               string
-	diskID           string // persisted session id used by App.RunPromptWithSession
-	workDir          string
-	cfg              config.Config
-	application      *app.App
-	mu               sync.Mutex
-	cancel           context.CancelFunc
-	promptCtx        context.Context
-	prompting        bool
-	promptDone       chan struct{}
-	closing          bool
-	triggerID        string
-	backendScheduler *trigger.Scheduler
-	triggerWake      chan struct{}
-	triggerStop      chan struct{}
-	triggerDetach    func()
-	closeOnce        sync.Once
-	v2Prompts        []v2PromptRecord
-	v2Skills         map[string]skill.Definition
-	pendingConfig    bool
-	configNotices    []string
-	toolCalls        map[string]string
+	id                   string
+	diskID               string // persisted session id used by App.RunPromptWithSession
+	workDir              string
+	cfg                  config.Config
+	application          *app.App
+	mu                   sync.Mutex
+	cancel               context.CancelFunc
+	promptCtx            context.Context
+	prompting            bool
+	promptDone           chan struct{}
+	closing              bool
+	triggerID            string
+	backendScheduler     *trigger.Scheduler
+	triggerWake          chan struct{}
+	triggerStop          chan struct{}
+	triggerDetach        func()
+	closeOnce            sync.Once
+	v2Prompts            []v2PromptRecord
+	promptCacheTimer     *time.Timer
+	promptBodiesReleased bool
+	v2Skills             map[string]skill.Definition
+	pendingConfig        bool
+	configNotices        []string
+	toolCalls            map[string]string
 	// toolCallsByID maps model tool_use ids (and generated ACP ids) to ACP toolCallIds.
 	toolCallsByID map[string]string
 	toolTitles    map[string]string
@@ -840,6 +842,9 @@ func (s *Server) replayPersistedHistory(ctx context.Context, sess *acpSession, r
 		return err
 	}
 	s.replayV2History(sess, loaded)
+	sess.mu.Lock()
+	sess.schedulePromptReleaseLocked()
+	sess.mu.Unlock()
 	if u := sessionUsageUpdate(ctx, sess.application, loaded, sess.cfg.MaxContextTokens); u != nil {
 		s.emitUpdate(sess.id, SessionUpdate{SessionUpdate: "usage_update", Usage: u})
 	}
@@ -1417,6 +1422,7 @@ func (sess *acpSession) beginPrompt(ctx context.Context, cancel context.CancelFu
 	if sess.prompting || sess.closing {
 		return false
 	}
+	sess.stopPromptCacheTimerLocked()
 	sess.prompting = true
 	sess.promptDone = make(chan struct{})
 	sess.promptCtx = ctx
@@ -1432,6 +1438,7 @@ func (sess *acpSession) endPrompt() {
 
 func (sess *acpSession) endPromptLocked() {
 	sess.prompting = false
+	sess.schedulePromptReleaseLocked()
 	if sess.promptDone != nil {
 		defer close(sess.promptDone)
 		sess.promptDone = nil
@@ -1466,6 +1473,7 @@ func (sess *acpSession) close() {
 	sess.closeOnce.Do(func() {
 		sess.mu.Lock()
 		sess.closing = true
+		sess.stopPromptCacheTimerLocked()
 		stop, detach := sess.triggerStop, sess.triggerDetach
 		sess.mu.Unlock()
 		if stop != nil {

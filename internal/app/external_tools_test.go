@@ -33,7 +33,7 @@ func externalTestConfig(t *testing.T) config.Config {
 	cfg.CodeGraph.Enabled = &disabled
 	cfg.Session.Dir = filepath.Join(t.TempDir(), "sessions")
 	cfg.Session.Enabled, cfg.Session.Persist = true, true
-	cfg.PermissionMode, cfg.Permissions.Mode = permission.ModeAuto, permission.ModeAuto
+	cfg.PermissionMode, cfg.Permissions.Mode = permission.ModeBot, permission.ModeBot
 	return cfg
 }
 
@@ -65,7 +65,7 @@ func externalCall(t *testing.T, s *ExternalToolSession, name string, args any) *
 }
 
 func TestExternalToolsExecuteWithoutApproval(t *testing.T) {
-	for _, mode := range []permission.Mode{permission.ModeAuto, permission.ModePlan, permission.ModeBypass} {
+	for _, mode := range []permission.Mode{permission.ModeBot, permission.ModePlan, permission.ModeBypass} {
 		t.Run(string(mode), func(t *testing.T) {
 			cfg := externalTestConfig(t)
 			cfg.PermissionMode, cfg.Permissions.Mode = mode, mode
