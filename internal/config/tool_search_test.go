@@ -7,8 +7,8 @@ import (
 )
 
 func TestToolSearchConfigDefaultsAndPersistence(t *testing.T) {
-	if !Default().ToolSearchEnabled() || !(Config{}).ToolSearchEnabled() {
-		t.Fatal("search must default on")
+	if Default().ToolSearchEnabled() || (Config{}).ToolSearchEnabled() {
+		t.Fatal("search must default off")
 	}
 	path := filepath.Join(t.TempDir(), "settings.json")
 	for _, enabled := range []bool{false, true, false} {

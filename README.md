@@ -150,9 +150,22 @@ solcode [flags]
 | `-max-turns` | from config | Maximum model/tool loop turns |
 | `-timeout` | `0` (disabled) | Maximum run duration; `0` disables the per-conversation deadline |
 | `-model` | from config | Override model (name or ID) |
+| `-api-key` | (none) | Provider API key for this run; overrides config and environment |
+| `-base-url` | (none) | Provider API endpoint for this run; overrides config and environment |
+| `-api-format` | from config | Provider wire format: `anthropic`, `openai` (Chat Completions), or `responses` (OpenAI Responses) |
 | `-acp` | off | Run as an Agent Client Protocol server on stdio (mutually exclusive with `-prompt` / TUI) |
 
 Config auto-discovery looks for `~/.solcode/settings.json`, `~/.solcode/settings.local.json`, `./.solcode/settings.json`, and `./.solcode/settings.local.json` in order; later files merge on top.
+
+### Direct provider startup
+
+You can point SolCode at a provider without editing settings by passing the endpoint and credentials on the command line:
+
+```
+solcode --base-url https://api.example.com/v1 --api-key sk-... --api-format openai --model gpt-5
+```
+
+Any of `-api-key`, `-base-url`, or `-api-format` switches the process to the direct single-provider path: configured `providers` are ignored for this run, CLI values outrank `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`, and malformed URLs or missing credentials fail startup before any request. The settings file stays untouched. The overrides apply to the TUI, batch runs, `serve`, ACP mode, and spawned backend processes.
 
 ### HTTP MCP agent server
 
@@ -889,7 +902,7 @@ All configuration lives in a JSON file. Example:
 
 At each application startup, SolCode requests `GET /v1/models` from every configured provider and merges the returned IDs into its available models. Local entries stay first and take precedence when a remote ID matches a local model name or ID, preserving all local model parameters. Discovery uses each provider's credentials, API format, environment overrides, and the configured proxy. Requests run with at most four concurrent providers and a five-second timeout per request; failures keep the local list usable. Discovered entries are runtime-only, unless explicitly edited in settings to create a local override.
 
-Tool discovery is enabled by default. To send all enabled model-visible tools directly, set:
+Tool discovery is disabled by default; all enabled model-visible tools are sent directly. To switch to the compact catalog with on-demand discovery, set:
 
 ```json
 {

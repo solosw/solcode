@@ -43,6 +43,9 @@ func main() {
 	var timeout time.Duration
 
 	var modelOverride string
+	var apiKeyOverride string
+	var baseURLOverride string
+	var apiFormatOverride string
 	var showVersion bool
 	var acpMode bool
 	var nativeWorker bool
@@ -57,6 +60,9 @@ func main() {
 	flag.IntVar(&maxTurns, "max-turns", 0, "Maximum model/tool loop turns")
 	flag.DurationVar(&timeout, "timeout", 0, "Maximum run duration (0 disables the timeout)")
 	flag.StringVar(&modelOverride, "model", "", "Override model (name or ID from config)")
+	flag.StringVar(&apiKeyOverride, "api-key", "", "Provider API key for this run (overrides config and environment)")
+	flag.StringVar(&baseURLOverride, "base-url", "", "Provider API endpoint for this run (overrides config and environment)")
+	flag.StringVar(&apiFormatOverride, "api-format", "", "Provider wire format for this run: anthropic, openai, or responses (overrides config)")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.BoolVar(&acpMode, "acp", false, "Run as an Agent Client Protocol server on stdio")
 	flag.BoolVar(&nativeWorker, "native-worker", false, "Internal: run one isolated llama.cpp generate/embed then exit")
@@ -138,6 +144,13 @@ func main() {
 	if workDir != "" {
 		applyWorkDirOverride(&cfg, workDir)
 	}
+	overrides := providerOverrides{apiKey: apiKeyOverride, baseURL: baseURLOverride, apiFormat: apiFormatOverride}
+	if overrides.set() {
+		if err := applyProviderOverrides(&cfg, overrides); err != nil {
+			fmt.Fprintf(os.Stderr, "provider override: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	if modelOverride != "" && (standalone || backendMode || serveMode) {
 		cfg.Model = modelOverride
 		if err := cfg.Normalize(); err != nil {
@@ -161,7 +174,7 @@ func main() {
 	}
 	if backendStart {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		conn, startErr := singletonConnection(ctx, configPath, timeout, maxTurns)
+		conn, startErr := singletonConnection(ctx, configPath, timeout, maxTurns, overrides)
 		cancel()
 		if startErr != nil {
 			fmt.Fprintf(os.Stderr, "start backend: %v\n", startErr)
@@ -176,14 +189,14 @@ func main() {
 		os.Exit(1)
 	}
 	if !standalone && acpMode {
-		if err := runACPProxy(cfg, timeout, maxTurns, configPath); err != nil {
+		if err := runACPProxy(cfg, timeout, maxTurns, configPath, overrides); err != nil {
 			fmt.Fprintf(os.Stderr, "run acp: %v\n", err)
 			os.Exit(1)
 		}
 		return
 	}
 	if !standalone && prompt != "" {
-		if err := runBatchProxy(cfg, prompt, timeout, maxTurns, configPath, modelOverride); err != nil {
+		if err := runBatchProxy(cfg, prompt, timeout, maxTurns, configPath, modelOverride, overrides); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -199,7 +212,7 @@ func main() {
 	}
 
 	if prompt == "" {
-		if err := runInteractiveACP(cfg, configPath, timeout, maxTurns, standalone, modelOverride); err != nil {
+		if err := runInteractiveACP(cfg, configPath, timeout, maxTurns, standalone, modelOverride, overrides); err != nil {
 			fmt.Fprintf(os.Stderr, "interactive TUI: %v\n", err)
 			os.Exit(1)
 		}
@@ -220,6 +233,17 @@ func conversationContext(timeout time.Duration) (context.Context, context.Cancel
 		return context.WithCancel(context.Background())
 	}
 	return context.WithTimeout(context.Background(), timeout)
+}
+
+// applyProviderOverrides switches to the direct single-provider path for this
+// run (--api-key/--base-url/--api-format) and preflights the endpoint so
+// malformed URLs or missing credentials fail before startup.
+func applyProviderOverrides(cfg *config.Config, overrides providerOverrides) error {
+	cfg.SetCLIProviderOverride(overrides.apiKey, overrides.baseURL, overrides.apiFormat)
+	if err := cfg.Normalize(); err != nil {
+		return err
+	}
+	return cfg.ValidateModelRuntime()
 }
 
 func applyWorkDirOverride(cfg *config.Config, workDir string) {
@@ -301,15 +325,42 @@ func periodicGC(ctx context.Context) {
 
 const backendIdleTimeout = 30 * time.Minute
 
-func backendStartArgs(configPath string, timeout time.Duration, maxTurns int) []string {
+// providerOverrides carries CLI --api-key/--base-url/--api-format so spawned
+// backend processes apply the same direct-provider settings.
+type providerOverrides struct {
+	apiKey    string
+	baseURL   string
+	apiFormat string
+}
+
+func (o providerOverrides) set() bool {
+	return o.apiKey != "" || o.baseURL != "" || o.apiFormat != ""
+}
+
+func (o providerOverrides) args() []string {
+	var flags []string
+	if o.apiKey != "" {
+		flags = append(flags, "--api-key", o.apiKey)
+	}
+	if o.baseURL != "" {
+		flags = append(flags, "--base-url", o.baseURL)
+	}
+	if o.apiFormat != "" {
+		flags = append(flags, "--api-format", o.apiFormat)
+	}
+	return flags
+}
+
+func backendStartArgs(configPath string, timeout time.Duration, maxTurns int, overrides providerOverrides) []string {
 	args := []string{"--backend", "--timeout", timeout.String(), "--max-turns", strconv.Itoa(maxTurns)}
 	if configPath != "" {
 		args = append(args, "--config", configPath)
 	}
+	args = append(args, overrides.args()...)
 	return args
 }
 
-func singletonConnection(ctx context.Context, configPath string, timeout time.Duration, maxTurns int) (net.Conn, error) {
+func singletonConnection(ctx context.Context, configPath string, timeout time.Duration, maxTurns int, overrides providerOverrides) (net.Conn, error) {
 	path, err := singleton.DefaultPath()
 	if err != nil {
 		return nil, err
@@ -319,7 +370,7 @@ func singletonConnection(ctx context.Context, configPath string, timeout time.Du
 		if err != nil {
 			return err
 		}
-		cmd := exec.Command(exe, backendStartArgs(configPath, timeout, maxTurns)...)
+		cmd := exec.Command(exe, backendStartArgs(configPath, timeout, maxTurns, overrides)...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 		return cmd.Start()
 	})
@@ -421,10 +472,10 @@ func runBackend(cfg config.Config, timeout time.Duration, maxTurns int) error {
 	})
 }
 
-func runACPProxy(cfg config.Config, timeout time.Duration, maxTurns int, configPath string) error {
+func runACPProxy(cfg config.Config, timeout time.Duration, maxTurns int, configPath string, overrides providerOverrides) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	conn, err := singletonConnection(ctx, configPath, timeout, maxTurns)
+	conn, err := singletonConnection(ctx, configPath, timeout, maxTurns, overrides)
 	if err != nil {
 		return err
 	}
@@ -455,10 +506,10 @@ func modelOptionValue(options []acp.SessionConfigOption, provider, model string)
 	return ""
 }
 
-func runBatchProxy(cfg config.Config, prompt string, timeout time.Duration, maxTurns int, configPath, modelOverride string) error {
+func runBatchProxy(cfg config.Config, prompt string, timeout time.Duration, maxTurns int, configPath, modelOverride string, overrides providerOverrides) error {
 	ctx, cancel := conversationContext(timeout)
 	defer cancel()
-	conn, err := singletonConnection(ctx, configPath, timeout, maxTurns)
+	conn, err := singletonConnection(ctx, configPath, timeout, maxTurns, overrides)
 	if err != nil {
 		return err
 	}

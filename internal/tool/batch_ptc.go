@@ -27,8 +27,9 @@ type ptcCall struct {
 }
 
 type ptcDispatchResult struct {
-	content *ContentBlock
-	err     error
+	content    *ContentBlock
+	background bool
+	err        error
 }
 
 // invokePTC owns the VM on this goroutine. Workers only dispatch tools; promise
@@ -39,7 +40,7 @@ func (bt *batchTool) invokePTC(ctx context.Context, uctx *UseContext, input json
 	}
 	var request struct {
 		Code        string `json:"code"`
-		Description string `json:"description,omitempty"`
+		Description string `json:"description,omitempty"` // Accept older clients without requesting a title.
 	}
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.DisallowUnknownFields()
@@ -143,10 +144,19 @@ func (bt *batchTool) invokePTC(ctx context.Context, uctx *UseContext, input json
 	_ = vm.Set("tools", tools)
 
 	var output strings.Builder
+	var receipts []string
 	var images []ContentBlock
 	var mediaTokens []string
 	imageBytes := 0
 	withImages := func(content *ContentBlock) *ContentBlock {
+		// Surface background receipts even if the script omitted console.log
+		// or failed later. The task ID is needed to match the eventual result.
+		for _, receipt := range receipts {
+			id, _, _ := strings.Cut(receipt, "\n")
+			if !strings.Contains(content.Text, id+"\n") && !strings.Contains(content.Text, id+`\n`) {
+				content.Text = ptcBoundedText(receipt+"\n"+content.Text, ptcMaxOutputRunes)
+			}
+		}
 		content.Images = images
 		if len(mediaTokens) > 0 {
 			content.Text += "\n" + strings.Join(mediaTokens, "\n")
@@ -224,6 +234,15 @@ func (bt *batchTool) invokePTC(ctx context.Context, uctx *UseContext, input json
 			}(i)
 		}
 		wg.Wait()
+		// Bash runs alone in its wave. A handoff at the deadline must reach
+		// the model without resolving await and running dependent operations.
+		if n == 1 && finished[0].background && ctx.Err() == nil && runCtx.Err() == context.DeadlineExceeded {
+			message := finished[0].content.Text + "\nPTC reached its deadline. Remaining script steps did not run."
+			if output.Len() != 0 {
+				message += "\n" + output.String()
+			}
+			return withImages(Result(ptcBoundedText(message, ptcMaxOutputRunes))), nil
+		}
 		if err := runCtx.Err(); err != nil {
 			return failure("PTC cancelled: " + err.Error())
 		}
@@ -231,6 +250,9 @@ func (bt *batchTool) invokePTC(ctx context.Context, uctx *UseContext, input json
 		// continuations may enqueue more calls, but cannot touch worker state.
 		for i, job := range wave {
 			result := finished[i]
+			if result.background {
+				receipts = append(receipts, result.content.Text)
+			}
 			var response map[string]any
 			switch {
 			case result.err != nil:
@@ -334,6 +356,10 @@ func dispatchPTCCall(ctx context.Context, uctx *UseContext, call ptcCall) (resul
 	}()
 	if err := ctx.Err(); err != nil {
 		return ptcDispatchResult{err: err}
+	}
+	if call.name == BashToolName && uctx.PTCBash != nil {
+		result.content, result.background = uctx.PTCBash(ctx, call.input)
+		return result
 	}
 	result.content, result.err = uctx.BatchDispatch(ctx, call.name, call.input)
 	return result

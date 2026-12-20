@@ -76,21 +76,38 @@ func (b *backgroundTools) execute(ctx context.Context, name, toolUseID string, i
 	// Full validation and permissions remain in ToolExecutor, including for
 	// explicit background calls; this only reads the scheduling hint.
 	_ = json.Unmarshal(input, &params)
+	return b.schedule(ctx, nil, name, toolUseID, params.RunInBackground, invoke)
+}
+
+// A PTC command belongs to the agent run. Only its foreground wait is
+// bounded by the script, so returning from the VM cannot cancel the job.
+func (b *backgroundTools) schedule(ctx, script context.Context, name, toolUseID string, immediate bool, invoke func(context.Context, func()) ToolResult) ToolResult {
+	cooperative := b.parentEvents != nil && name == tool.TaskToolName
 	runCtx, cancel := context.WithCancel(ctx)
 	job := &backgroundTool{
 		id: fmt.Sprintf("background-%d", backgroundToolSequence.Add(1)), toolName: name, toolUseID: toolUseID,
 		cancel: cancel, done: make(chan struct{}),
 	}
 	started := make(chan struct{})
+	var scriptDone <-chan struct{}
+	if script != nil {
+		scriptDone = script.Done()
+	}
 	go func() {
 		defer cancel()
+		defer func() {
+			// PTC's dispatcher cannot recover a panic across this goroutine.
+			if recovered := recover(); recovered != nil {
+				job.result = ToolResult{Content: tool.ErrorResult(fmt.Sprintf("%s panic: %v", name, recovered)), IsError: true}
+			}
+			job.contextErr = runCtx.Err()
+			close(job.done)
+			select {
+			case b.wake <- struct{}{}:
+			default:
+			}
+		}()
 		job.result = invoke(runCtx, func() { close(started) })
-		job.contextErr = runCtx.Err()
-		close(job.done)
-		select {
-		case b.wake <- struct{}{}:
-		default:
-		}
 	}()
 	// Permission dialogs, guardrails, and pre-tool hooks remain foreground.
 	// Rejections return their real result without any background acknowledgement.
@@ -101,10 +118,18 @@ func (b *backgroundTools) execute(ctx context.Context, name, toolUseID string, i
 		cancel()
 		return ToolResult{Content: tool.ErrorResult("tool canceled"), IsError: true}
 	case <-started:
+	case <-scriptDone:
+		// Never detach a tool still waiting on approval or a pre-tool hook.
+		select {
+		case <-started:
+		default:
+			cancel()
+			return ToolResult{Content: tool.ErrorResult(script.Err().Error()), IsError: true}
+		}
 	}
-	if !params.RunInBackground || b.cooperativeOnly {
+	if !immediate || b.cooperativeOnly {
 		var timeout <-chan time.Time
-		if !b.cooperativeOnly {
+		if !b.cooperativeOnly && script == nil {
 			timer := time.NewTimer(b.yieldAfter)
 			defer timer.Stop()
 			timeout = timer.C
@@ -125,6 +150,8 @@ func (b *backgroundTools) execute(ctx context.Context, name, toolUseID string, i
 			case <-ctx.Done():
 				cancel()
 				return ToolResult{Content: tool.ErrorResult("tool canceled"), IsError: true}
+			case <-scriptDone:
+				waiting = false
 			case <-timeout:
 				waiting = false
 			case <-wake:
@@ -136,6 +163,10 @@ func (b *backgroundTools) execute(ctx context.Context, name, toolUseID string, i
 			return job.result
 		default:
 		}
+	}
+	if script != nil && (script.Err() == context.Canceled || ctx.Err() != nil) {
+		cancel()
+		return ToolResult{Content: tool.ErrorResult("tool canceled"), IsError: true}
 	}
 	b.pending = append(b.pending, job)
 	return ToolResult{

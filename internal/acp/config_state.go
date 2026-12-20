@@ -6,11 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/solosw/solcode/internal/config"
 	"github.com/solosw/solcode/internal/permission"
@@ -37,22 +34,7 @@ func configErrorCode(err error) int {
 // Preflight is local: do not probe a paid model endpoint or claim a provider is
 // reachable. Missing credentials and malformed URLs fail before any commit.
 func validateModelRuntime(cfg config.Config) error {
-	if strings.TrimSpace(cfg.Model) == "" {
-		return fmt.Errorf("selected model has no model ID")
-	}
-	local := false
-	if cfg.BaseURL != "" {
-		u, err := url.Parse(cfg.BaseURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-			return fmt.Errorf("provider %q has an invalid API endpoint", cfg.Provider)
-		}
-		ip := net.ParseIP(u.Hostname())
-		local = strings.EqualFold(u.Hostname(), "localhost") || (ip != nil && ip.IsLoopback())
-	}
-	if strings.TrimSpace(cfg.APIKey) == "" && !local {
-		return fmt.Errorf("provider %q has no API credentials; configure its API key before selecting this model", cfg.Provider)
-	}
-	return nil
+	return cfg.ValidateModelRuntime()
 }
 
 // WithModel/Normalize resolves environment variables and normalizes models in

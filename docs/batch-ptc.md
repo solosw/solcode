@@ -15,7 +15,8 @@ BatchTool keeps its name and switches schema when the application loads settings
 PTC is enabled by default. Set `batch.ptc.enabled` to `false` as shown above
 to use the static `operations` batch schema.
 
-With PTC enabled, the model supplies `{"code":"..."}` to `BatchTool`.
+With PTC enabled, the model supplies only `{"code":"..."}` to `BatchTool`.
+A Bash activity title can be provided in the child call itself.
 No Node.js installation is required: the Goja runtime is compiled into the Go
 binary. Changes to this option take effect when settings are reloaded and the
 tool registry is rebuilt. PTC requests reject unknown envelope fields; legacy
@@ -40,12 +41,19 @@ Available names: View, Grep, Glob, LS, Edit, MultiEdit, Write, MultiWrite,
 Patch, Bash and LSP. Each returns a Promise. Always await dependent calls;
 `Promise.all` actually dispatches independent safe reads concurrently, bounded
 by `batch.max_parallel`. Only tools declaring both read-only and concurrency-safe
-are eligible. Mutations, Bash, and unsafe reads act as serial barriers; no read
-or other write overlaps them. Calls are queued in JavaScript invocation order,
+are eligible. Mutations, foreground Bash calls and unsafe reads act as serial barriers. Calls are queued in JavaScript invocation order,
 run in bounded waves, and settled in that order on a single VM goroutine.
 Do not rely on `Promise.race` to cancel tool calls or return before a wave finishes.
 
-Intermediate results stay in the script; `console.log` returns selected findings.
+With main-agent background scheduling enabled and capacity available, a Bash
+call with `run_in_background: true` returns a task receipt immediately. A foreground
+Bash command still running when the two-minute script deadline expires can
+continue in the background until its own deadline. The script stops at that
+point and skips any remaining steps. The agent receives the task ID and a
+completion notification. Wait for that notification before dependent work.
+Canceling the run also cancels its background commands.
+
+Background receipts are always surfaced. Use `console.log` for other findings.
 Child calls pass through the existing Engine ToolExecutor, including its
 permissions, hooks, allowlists, checkpoints, guardrails and per-tool timeouts.
 Allowing BatchTool alone never authorizes its children. Arbitrary PTC code is

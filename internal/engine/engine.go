@@ -1251,6 +1251,36 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 				}
 				return child.Content, nil
 			}
+			if use.Name == tool.BatchToolName && isMain && e.config.BackgroundTasksEnabled {
+				// PTC serializes Bash calls. Short foreground commands keep the batch
+				// card and its context. A detached terminal needs its own activity ID.
+				toolEnv.UseContext.PTCBash = func(script context.Context, input json.RawMessage) (*tool.ContentBlock, bool) {
+					var params tool.BashParams
+					_ = json.Unmarshal(input, &params)
+					timeout := params.Timeout
+					if timeout <= 0 {
+						timeout = tool.DefaultTimeout
+					}
+					deadline, _ := script.Deadline()
+					commandLimit := time.Duration(min(timeout, tool.MaxTimeout)) * time.Millisecond
+					if len(background.pending) >= maxBackgroundTools || (!params.RunInBackground && commandLimit < time.Until(deadline)) {
+						content, _ := toolEnv.UseContext.BatchDispatch(script, tool.BashToolName, input)
+						return content, false
+					}
+					child := *toolEnv.UseContext
+					child.MessageID = agent.NewID("ptc-bash")
+					if e.config.OnToolStart != nil {
+						e.config.OnToolStart(tool.BashToolName, input, child.MessageID)
+					}
+					result := background.schedule(ctx, script, tool.BashToolName, child.MessageID, params.RunInBackground, func(runCtx context.Context, onStart func()) ToolResult {
+						return executor.Execute(runCtx, ToolCall{Name: tool.BashToolName, Input: input}, ToolEnv{UseContext: &child, OnInvokeStart: onStart, OutputManaged: true})
+					})
+					if !result.Background && e.config.OnToolDone != nil {
+						e.config.OnToolDone(tool.BashToolName, result.Content.Text, result.IsError, child.MessageID)
+					}
+					return result.Content, result.Background
+				}
+			}
 			toolResult := background.execute(ctx, backgroundSchedulingName(e.config.Tools, use.Name), use.ID, input, func(runCtx context.Context, onStart func()) ToolResult {
 				env := toolEnv
 				env.OnInvokeStart = onStart

@@ -144,6 +144,63 @@ func TestApplyWorkDirOverridePreservesCustomStateDirs(t *testing.T) {
 	}
 }
 
+func TestApplyProviderOverridesDirectProvider(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "env-key")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://env.example.com")
+	cfg := config.Default()
+	cfg.Provider = "configured"
+	cfg.Providers = []config.ProviderConfig{{
+		Name:    "configured",
+		APIKey:  "configured-key",
+		BaseURL: "https://configured.example.com",
+		Models:  []config.ModelConfig{{Name: "default", ID: "configured-model", Default: true}},
+	}}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("Normalize() = %v", err)
+	}
+
+	overrides := providerOverrides{apiKey: "cli-key", baseURL: "http://127.0.0.1:8080", apiFormat: "openai"}
+	if err := applyProviderOverrides(&cfg, overrides); err != nil {
+		t.Fatalf("applyProviderOverrides() = %v", err)
+	}
+	if cfg.Provider != "" || len(cfg.Providers) != 0 {
+		t.Fatalf("providers not cleared: provider=%q providers=%d", cfg.Provider, len(cfg.Providers))
+	}
+	if cfg.APIKey != "cli-key" || cfg.BaseURL != "http://127.0.0.1:8080" {
+		t.Fatalf("APIKey=%q BaseURL=%q, want CLI values", cfg.APIKey, cfg.BaseURL)
+	}
+	if cfg.APIFormat != "openai" {
+		t.Fatalf("APIFormat = %q, want openai", cfg.APIFormat)
+	}
+	if cfg.Model == "" {
+		t.Fatal("Model must stay set for the direct provider path")
+	}
+
+	cfg.APIKey = ""
+	cfg.BaseURL = "https://remote.example.com/v1"
+	if err := cfg.ValidateModelRuntime(); err == nil {
+		t.Fatal("missing credentials must fail the runtime preflight")
+	}
+	cfg.APIKey = "cli-key"
+	if err := cfg.ValidateModelRuntime(); err != nil {
+		t.Fatalf("ValidateModelRuntime() = %v", err)
+	}
+}
+
+func TestProviderOverrideArgsCarriedToBackendStart(t *testing.T) {
+	overrides := providerOverrides{apiKey: "k", baseURL: "http://127.0.0.1:8080", apiFormat: "responses"}
+	args := backendStartArgs("/tmp/settings.json", 30*time.Second, 12, overrides)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--api-key k", "--base-url http://127.0.0.1:8080", "--api-format responses", "--backend", "--config /tmp/settings.json"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("backend args %q missing %q", joined, want)
+		}
+	}
+	if empty := (providerOverrides{}); empty.set() {
+		t.Fatal("empty overrides must report unset")
+	}
+}
+
 func TestConversationContextWithoutTimeoutHasNoDeadline(t *testing.T) {
 	ctx, cancel := conversationContext(0)
 	defer cancel()

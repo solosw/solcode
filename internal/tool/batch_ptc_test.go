@@ -20,11 +20,8 @@ func TestBatchPTCSwitchSchema(t *testing.T) {
 		t.Fatal("PTC container must not be classified as read-only")
 	}
 	props := ptc.InputSchema()["properties"].(map[string]any)
-	if _, ok := props["code"]; !ok {
-		t.Fatal("PTC schema missing code")
-	}
-	if _, ok := props["operations"]; ok {
-		t.Fatal("PTC must not expose operations")
+	if _, ok := props["code"]; !ok || len(props) != 1 {
+		t.Fatalf("PTC should only request code: %v", props)
 	}
 }
 

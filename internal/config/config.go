@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -126,6 +128,10 @@ type Config struct {
 	defaultThinking           bool
 	manualContextTokens       int64
 	lastResolvedContextTokens int64
+	// CLI provider overrides (--api-key/--base-url) outrank environment
+	// fallback and must survive later Normalize calls. Runtime-only.
+	cliAPIKeySet  bool
+	cliBaseURLSet bool
 
 	// SupportedEfforts overrides compatibility defaults for a legacy endpoint.
 	SupportedEfforts []string `json:"supported_efforts"`
@@ -1112,11 +1118,54 @@ func (cfg Config) validateProviders() error {
 	return nil
 }
 
+// SetCLIProviderOverride switches the config to the direct single-provider
+// path used by --api-key/--base-url/--api-format: configured providers are
+// ignored for this process and CLI values outrank environment fallback in
+// later Normalize calls.
+func (cfg *Config) SetCLIProviderOverride(apiKey, baseURL, apiFormat string) {
+	if apiKey != "" {
+		cfg.APIKey = apiKey
+		cfg.cliAPIKeySet = true
+	}
+	if baseURL != "" {
+		cfg.BaseURL = baseURL
+		cfg.cliBaseURLSet = true
+	}
+	if strings.TrimSpace(apiFormat) != "" {
+		cfg.defaultAPIFormat = anthropic.NormalizeFormat(apiFormat)
+		cfg.APIFormat = cfg.defaultAPIFormat
+	}
+	cfg.Providers = nil
+	cfg.Provider = ""
+}
+
+// ValidateModelRuntime checks the selected provider endpoint without probing
+// it: malformed URLs and missing credentials fail before startup. Local
+// loopback endpoints may omit credentials.
+func (cfg Config) ValidateModelRuntime() error {
+	if strings.TrimSpace(cfg.Model) == "" {
+		return fmt.Errorf("selected model has no model ID")
+	}
+	local := false
+	if cfg.BaseURL != "" {
+		u, err := url.Parse(cfg.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("provider %q has an invalid API endpoint", cfg.Provider)
+		}
+		ip := net.ParseIP(u.Hostname())
+		local = strings.EqualFold(u.Hostname(), "localhost") || (ip != nil && ip.IsLoopback())
+	}
+	if strings.TrimSpace(cfg.APIKey) == "" && !local {
+		return fmt.Errorf("provider %q has no API credentials; configure its API key before selecting this model", cfg.Provider)
+	}
+	return nil
+}
+
 func applyEnvLegacy(cfg *Config) {
-	if v := os.Getenv("ANTHROPIC_API_KEY"); v != "" {
+	if v := os.Getenv("ANTHROPIC_API_KEY"); v != "" && !cfg.cliAPIKeySet {
 		cfg.APIKey = v
 	}
-	if v := os.Getenv("ANTHROPIC_BASE_URL"); v != "" {
+	if v := os.Getenv("ANTHROPIC_BASE_URL"); v != "" && !cfg.cliBaseURLSet {
 		cfg.BaseURL = v
 	}
 	if cfg.Model == "" {

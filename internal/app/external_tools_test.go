@@ -31,6 +31,8 @@ func externalTestConfig(t *testing.T) config.Config {
 	cfg.Jev.Enabled, cfg.ComputerUse.Enabled = false, false
 	disabled := false
 	cfg.CodeGraph.Enabled = &disabled
+	on := true
+	cfg.ToolSearch.Enabled = &on
 	cfg.Session.Dir = filepath.Join(t.TempDir(), "sessions")
 	cfg.Session.Enabled, cfg.Session.Persist = true, true
 	cfg.PermissionMode, cfg.Permissions.Mode = permission.ModeBot, permission.ModeBot

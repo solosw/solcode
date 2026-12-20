@@ -18,6 +18,46 @@ import (
 	"github.com/solosw/solcode/internal/tool"
 )
 
+func TestPTCEngineDetachedBashOutlivesScript(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	jobs := tool.NewBackgroundJobs(2)
+	registry := tool.NewRegistry()
+	registry.Register(tool.NewBatchToolWithPTC(tool.DefaultBatchLimits, true), tool.NewBashToolWithJobs(nil, jobs))
+	calls := 0
+	client := backgroundTestClient(func(_ context.Context, req cpanthropic.MessageRequest) (*sdk.Message, error) {
+		calls++
+		switch calls {
+		case 1:
+			// The shell can finish only after the next model request.
+			code := `const r = await tools.Bash({command:"while [ ! -f release ]; do sleep 0.02; done; echo finished >> result; echo shell-complete", timeout:180000, run_in_background:true}); console.log(r);`
+			return backgroundMessage(t, backgroundCall("ptc", tool.BatchToolName, map[string]any{"code": code})), nil
+		case 2:
+			texts := backgroundResultTexts(req.Messages, "ptc")
+			if len(texts) != 1 || strings.Count(texts[0], "running_in_background") != 1 {
+				t.Fatalf("missing or repeated background receipt: %v", texts)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		case 3:
+			if !messagesContain(req.Messages, "shell-complete") || !messagesContain(req.Messages, "status: completed") {
+				t.Error("shell result missing from completion")
+			}
+		default:
+			t.Fatalf("unexpected model request %d", calls)
+		}
+		return backgroundMessage(t), nil
+	})
+	eng := NewEngine(Config{Client: client, Tools: registry, BackgroundTasksEnabled: true, MaxTurns: 4})
+	result := eng.Run(ctx, agent.AgentConfig{ID: "main", Prompt: "test", WorkDir: dir})
+	data, err := os.ReadFile(filepath.Join(dir, "result"))
+	if result.Error != "" || err != nil || string(data) != "finished\n" || calls != 3 || len(jobs.RunningIDs()) != 0 {
+		t.Fatalf("result=%+v requests=%d output=%q err=%v jobs=%v", result, calls, data, err, jobs.RunningIDs())
+	}
+}
+
 func TestPTCEngineCancelsRealBashAfterShellExit(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

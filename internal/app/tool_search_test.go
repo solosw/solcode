@@ -18,6 +18,8 @@ func TestToolSearchStartupAndReload(t *testing.T) {
 	cfg.Memory.Organizer.Enabled = false
 	off := false
 	cfg.CodeGraph.Enabled = &off
+	on := true
+	cfg.ToolSearch.Enabled = &on
 	application, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)

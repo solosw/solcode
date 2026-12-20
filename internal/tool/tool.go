@@ -35,8 +35,10 @@ type UseContext struct {
 	// ParentContext is a read-only fork source; never carries execution permissions.
 	ParentContext agent.Snapshot
 	BatchDispatch func(ctx context.Context, name string, input json.RawMessage) (*ContentBlock, error)
-	BatchLookup   func(name string) Tool
-	BatchTools    func() []Tool
+	// PTCBash can hand an in-flight command to the owning run at the script deadline.
+	PTCBash     func(context.Context, json.RawMessage) (result *ContentBlock, background bool)
+	BatchLookup func(name string) Tool
+	BatchTools  func() []Tool
 
 	SessionID string
 	RunID     string

@@ -14,7 +14,7 @@ import (
 
 // runInteractiveACP starts the complete upstream Martty client. Its ACP agent is
 // this executable's stdio proxy, so terminal and IDE sessions share the backend.
-func runInteractiveACP(cfg config.Config, configPath string, timeout time.Duration, maxTurns int, standalone bool, modelOverride string) error {
+func runInteractiveACP(cfg config.Config, configPath string, timeout time.Duration, maxTurns int, standalone bool, modelOverride string, overrides providerOverrides) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -53,6 +53,9 @@ func runInteractiveACP(cfg config.Config, configPath string, timeout time.Durati
 		agentArgs = append(agentArgs, "--standalone")
 	}
 	for _, arg := range agentArgs {
+		args = append(args, "--agent-arg", arg)
+	}
+	for _, arg := range overrides.args() {
 		args = append(args, "--agent-arg", arg)
 	}
 	if modelOverride != "" {
