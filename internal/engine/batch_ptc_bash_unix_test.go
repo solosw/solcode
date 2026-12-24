@@ -15,6 +15,7 @@ import (
 	"github.com/solosw/solcode/internal/agent"
 	cpanthropic "github.com/solosw/solcode/internal/anthropic"
 	"github.com/solosw/solcode/internal/hook"
+	"github.com/solosw/solcode/internal/permission"
 	"github.com/solosw/solcode/internal/tool"
 )
 
@@ -55,6 +56,50 @@ func TestPTCEngineDetachedBashOutlivesScript(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "result"))
 	if result.Error != "" || err != nil || string(data) != "finished\n" || calls != 3 || len(jobs.RunningIDs()) != 0 {
 		t.Fatalf("result=%+v requests=%d output=%q err=%v jobs=%v", result, calls, data, err, jobs.RunningIDs())
+	}
+}
+
+func TestPTCEngineForegroundBashFailureWithLiveChild(t *testing.T) {
+	for _, tc := range []struct{ name, code, want string }{
+		{"exit", `console.log(await tools.Bash({command:"echo failed-command >&2; exit 7"}))`, "failed-command"},
+		{"deadline", `console.log(await tools.Bash({command:"sleep 5",timeout:100}))`, "Command timed out"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			runner := detachedTestRunner{started: make(chan struct{}), release: make(chan struct{})}
+			coordinator := agent.NewCoordinator(runner)
+			defer coordinator.Close()
+			registry := tool.NewRegistry()
+			registry.Register(tool.NewTaskTool(coordinator), tool.NewBatchToolWithPTC(tool.DefaultBatchLimits, true), tool.NewBashTool())
+			calls := 0
+			client := backgroundTestClient(func(_ context.Context, req cpanthropic.MessageRequest) (*sdk.Message, error) {
+				calls++
+				switch calls {
+				case 1:
+					return backgroundMessage(t,
+						backgroundCall("spawn", tool.TaskToolName, map[string]any{"action": "spawn", "description": "child", "prompt": "work"}),
+						backgroundCall("ptc", tool.BatchToolName, map[string]any{"code": tc.code})), nil
+				case 2:
+					// The child can only finish after the model sees the failed command.
+					texts := backgroundResultTexts(req.Messages, "ptc")
+					if len(texts) != 1 || !strings.Contains(texts[0], `"ok":false`) || !strings.Contains(texts[0], tc.want) {
+						t.Errorf("missing PTC Bash error: %v", texts)
+					}
+					close(runner.release)
+				case 3:
+					if !messagesContain(req.Messages, "async-child-result") {
+						t.Error("missing child result")
+					}
+				}
+				return backgroundMessage(t), nil
+			})
+			eng := NewEngine(Config{Client: client, Tools: registry, Permissions: permission.NewService(permission.ModeUltra), BackgroundTasksEnabled: true, MaxTurns: 4})
+			result := eng.Run(ctx, agent.AgentConfig{ID: "main", Prompt: "work", WorkDir: t.TempDir()})
+			if result.Error != "" || calls != 3 {
+				t.Fatalf("error=%q calls=%d", result.Error, calls)
+			}
+		})
 	}
 }
 

@@ -196,10 +196,11 @@ func sessionHistoryUpdates(s *session.Session) []SessionUpdate {
 				updates = append(updates, SessionUpdate{SessionUpdate: "agent_thought_chunk", Content: &content})
 			case block.OfToolUse != nil:
 				input, _ := json.Marshal(block.OfToolUse.Input)
+				title, input := toolActivity(block.OfToolUse.Name, input)
 				updates = append(updates, SessionUpdate{
 					SessionUpdate: "tool_call",
 					ToolCallID:    block.OfToolUse.ID,
-					Title:         toolActivityTitle(block.OfToolUse.Name, input),
+					Title:         title,
 					Kind:          toolKind(block.OfToolUse.Name),
 					Status:        ToolCallCompleted,
 					RawInput:      input,
@@ -246,19 +247,28 @@ func toolResultIsError(result *sdk.ToolResultBlockParam) bool {
 	return result.IsError.Or(false)
 }
 
-func toolActivityTitle(name string, input json.RawMessage) string {
+func toolActivity(name string, input json.RawMessage) (string, json.RawMessage) {
 	if name != tool.BashToolName && name != tool.BatchToolName {
-		return name
+		return name, input
 	}
 	var params struct {
-		Description string `json:"description"`
+		Code        json.RawMessage `json:"code"`
+		Description string          `json:"description"`
 		Operations  []struct {
 			Tool  string
 			Input struct{ Description string }
 		} `json:"operations"`
 	}
 	if json.Unmarshal(input, &params) != nil {
-		return name
+		return name, input
+	}
+	// Old PTC records could carry an activity title. Show only the script
+	// on live and replayed cards without changing the original tool input.
+	if name == tool.BatchToolName && len(params.Code) > 0 {
+		if params.Description != "" {
+			input, _ = json.Marshal(map[string]json.RawMessage{"code": params.Code})
+		}
+		return name, input
 	}
 	text := params.Description
 	if name == tool.BatchToolName && len(params.Operations) > 0 {
@@ -276,12 +286,12 @@ func toolActivityTitle(name string, input json.RawMessage) string {
 	}
 	text = strings.Join(strings.Fields(text), " ")
 	if text == "" {
-		return name
+		return name, input
 	}
 	if chars := []rune(text); len(chars) > 100 {
-		return string(chars[:99]) + "…"
+		return string(chars[:99]) + "…", input
 	}
-	return text
+	return text, input
 }
 
 func toolKind(name string) string {

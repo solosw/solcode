@@ -251,6 +251,66 @@ func TestBackgroundCompletionFailureIsDelivered(t *testing.T) {
 	}
 }
 
+func TestBashFailureResumesBeforeAnotherChildFinishes(t *testing.T) {
+	for _, detached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("detached=%t", detached), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			runner := detachedTestRunner{started: make(chan struct{}), release: make(chan struct{})}
+			coordinator := agent.NewCoordinator(runner)
+			defer coordinator.Close()
+			releaseBash := make(chan struct{})
+			registry := tool.NewRegistry()
+			registry.Register(tool.NewTaskTool(coordinator), &backgroundTestTool{name: tool.BashToolName, run: func(ctx context.Context) *tool.ContentBlock {
+				if detached {
+					select {
+					case <-releaseBash:
+					case <-ctx.Done():
+					}
+				}
+				return tool.ErrorResult("exit code 7")
+			}})
+			calls, handled := 0, false
+			client := backgroundTestClient(func(_ context.Context, req cpanthropic.MessageRequest) (*sdk.Message, error) {
+				calls++
+				if calls == 1 {
+					return backgroundMessage(t,
+						backgroundCall("spawn", tool.TaskToolName, map[string]any{"action": "spawn", "description": "child", "prompt": "work"}),
+						backgroundCall("job", tool.BashToolName, map[string]any{"run_in_background": detached})), nil
+				}
+				if detached && calls == 2 {
+					if texts := backgroundResultTexts(req.Messages, "job"); len(texts) != 1 || !strings.Contains(texts[0], "running_in_background") {
+						t.Errorf("missing receipt: %v", texts)
+					}
+				}
+				if !handled && (!detached || messagesContain(req.Messages, "exit code 7")) {
+					if !detached && strings.Join(backgroundResultTexts(req.Messages, "job"), "") != "exit code 7" {
+						t.Error("missing foreground failure")
+					}
+					handled = true
+					close(runner.release)
+				}
+				return backgroundMessage(t), nil
+			})
+			eng := NewEngine(Config{Client: client, Tools: registry, Permissions: permission.NewService(permission.ModeUltra), BackgroundTasksEnabled: true, MaxTurns: 5,
+				OnStatus: func(status string) {
+					if !handled && status == "Waiting for child question or background completion" {
+						close(releaseBash)
+					}
+					if !handled && status == "Waiting for child question or completion" {
+						t.Error("parked before delivering Bash failure")
+						cancel()
+					}
+				},
+			})
+			result := eng.RunWithHistory(ctx, RunRequest{AgentConfig: agent.AgentConfig{ID: "main", Prompt: "work", WorkDir: t.TempDir()}})
+			if result.AgentResult.Error != "" || !handled || !messagesContain(result.Messages, "async-child-result") {
+				t.Fatalf("error=%q calls=%d handled=%v", result.AgentResult.Error, calls, handled)
+			}
+		})
+	}
+}
+
 func TestBackgroundIdleRunAcceptsQueuedUserPrompt(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()

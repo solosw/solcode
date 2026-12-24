@@ -984,7 +984,7 @@ func (s *Server) emitToolStart(sess *acpSession, name string, input json.RawMess
 	if id == "" {
 		id = s.nextToolCallID()
 	}
-	title := toolActivityTitle(name, input)
+	title, displayInput := toolActivity(name, input)
 	sess.mu.Lock()
 	if sess.toolCallsByID == nil {
 		sess.toolCallsByID = make(map[string]string)
@@ -1016,7 +1016,7 @@ func (s *Server) emitToolStart(sess *acpSession, name string, input json.RawMess
 		Title:         title,
 		Kind:          toolKind(name),
 		Status:        ToolCallInProgress,
-		RawInput:      input,
+		RawInput:      displayInput,
 		ToolContent:   diffs,
 		Locations:     locations,
 	})

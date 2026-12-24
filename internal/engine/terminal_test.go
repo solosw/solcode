@@ -144,6 +144,70 @@ func TestPTCBashContinuesPastScriptDeadline(t *testing.T) {
 	}
 }
 
+func TestBashFailureDuringReplyResumesModel(t *testing.T) {
+	for _, mode := range []permission.Mode{permission.ModeBypass, permission.ModeUltra} {
+		for _, ptc := range []bool{false, true} {
+			for _, timeout := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/ptc=%t/timeout=%t", mode, ptc, timeout), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						registry := tool.NewRegistry()
+						registry.Register(tool.NewBatchToolWithPTC(tool.DefaultBatchLimits, true), tool.NewBashTool())
+						want := "exit code 7"
+						if timeout {
+							want = "Command timed out"
+						}
+						runner := terminalRunnerFunc(func(ctx context.Context, _ *tool.UseContext, _ string, _ []string) (*tool.ContentBlock, error) {
+							if timeout {
+								<-ctx.Done()
+								if ctx.Err() != context.DeadlineExceeded {
+									t.Errorf("unexpected cancellation: %v", ctx.Err())
+								}
+							} else {
+								time.Sleep(500 * time.Millisecond)
+							}
+							return tool.ErrorResult(want), nil
+						})
+						calls, failures := 0, 0
+						client := backgroundTestClient(func(_ context.Context, req cpanthropic.MessageRequest) (*sdk.Message, error) {
+							calls++
+							switch calls {
+							case 1:
+								if ptc {
+									return backgroundMessage(t, backgroundCall("job", tool.BatchToolName, map[string]any{"code": `await tools.Bash({command:"test",timeout:1000,run_in_background:true})`})), nil
+								}
+								return backgroundMessage(t, backgroundCall("job", tool.BashToolName, map[string]any{"command": "test", "timeout": 1000, "run_in_background": true})), nil
+							case 2:
+								if texts := backgroundResultTexts(req.Messages, "job"); len(texts) != 1 || !strings.Contains(texts[0], "running_in_background") {
+									t.Errorf("missing background receipt: %v", texts)
+								}
+								time.Sleep(2 * time.Second) // Bash finishes while the model is replying.
+							case 3:
+								if !messagesContain(req.Messages, "status: failed") || !messagesContain(req.Messages, want) || len(backgroundResultTexts(req.Messages, "job")) != 1 {
+									t.Error("missing failure or duplicate tool result")
+								}
+							default:
+								t.Fatalf("unexpected request %d", calls)
+							}
+							return backgroundMessage(t), nil
+						})
+						eng := NewEngine(Config{Client: client, Tools: registry, TerminalRunner: runner, Permissions: permission.NewService(mode), BackgroundTasksEnabled: true,
+							OnToolDone: func(name, output string, failed bool, _ string) {
+								if name == tool.BashToolName && failed && output == want {
+									failures++
+								}
+							},
+						})
+						result := eng.Run(t.Context(), agent.AgentConfig{ID: "main", Prompt: "work"})
+						if result.Error != "" || calls != 3 || failures != 1 {
+							t.Fatalf("error=%q model calls=%d Bash failures=%d", result.Error, calls, failures)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
 func TestPTCBashSchedulingBoundaries(t *testing.T) {
 	for _, scenario := range []string{"denied", "disabled", "cancel", "command timeout", "foreground"} {
 		t.Run(scenario, func(t *testing.T) {

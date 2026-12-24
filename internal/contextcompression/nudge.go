@@ -14,11 +14,15 @@ type NudgeConfig struct {
 }
 
 func (c NudgeConfig) Defaults() NudgeConfig {
+	const defaultPressure = .85
 	if !(c.MinPressure > 0 && c.MinPressure < 1) {
-		c.MinPressure = .45
+		c.MinPressure = defaultPressure
+		if c.MaxPressure > 0 && c.MaxPressure < defaultPressure {
+			c.MinPressure = c.MaxPressure
+		}
 	}
 	if !(c.MaxPressure >= c.MinPressure && c.MaxPressure < 1) {
-		c.MaxPressure = max(.75, c.MinPressure)
+		c.MaxPressure = max(defaultPressure, c.MinPressure)
 	}
 	if !(c.EmergencyPressure >= c.MaxPressure && c.EmergencyPressure <= 1) {
 		c.EmergencyPressure = max(.95, c.MaxPressure)

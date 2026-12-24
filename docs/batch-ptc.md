@@ -16,7 +16,9 @@ PTC is enabled by default. Set `batch.ptc.enabled` to `false` as shown above
 to use the static `operations` batch schema.
 
 With PTC enabled, the model supplies only `{"code":"..."}` to `BatchTool`.
-A Bash activity title can be provided in the child call itself.
+PTC Bash calls omit `description`. Edit, Write, MultiEdit and MultiWrite omit
+`desc`, including inside `edits` and `files`. These fields are rejected before
+the corresponding call runs. Static batches retain their existing fields.
 No Node.js installation is required: the Goja runtime is compiled into the Go
 binary. Changes to this option take effect when settings are reloaded and the
 tool registry is rebuilt. PTC requests reject unknown envelope fields; legacy

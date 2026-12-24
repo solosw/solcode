@@ -494,10 +494,10 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 			result.Messages = append(result.Messages, sdk.NewUserMessage(sdk.NewTextBlock(notification)))
 		}
 	}()
-	drainBackground := func(skipBashWake bool) int {
+	drainBackground := func(skipSuccessfulBash bool) int {
 		completed := 0
 		notifications := background.drain(func(name, output string, isError bool, toolUseID string) {
-			if !skipBashWake || name != tool.BashToolName {
+			if !skipSuccessfulBash || name != tool.BashToolName || isError {
 				completed++
 			}
 			backgroundDone(name, output, isError, toolUseID)
@@ -631,6 +631,9 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 			IsError:         isError,
 		})
 	}
+	// Only a successful foreground turn can park the parent. A failure,
+	// background receipt or event already consumed must reach the model.
+	parkAfterTools := false
 	for turn := 0; turnLimit <= 0 || turn < turnLimit; turn++ {
 		if err := ctx.Err(); err != nil {
 			return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: err.Error()}, Messages: messages}
@@ -640,10 +643,11 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 			return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: messageErr.Error(), NoRetry: true}, Messages: messages}
 		}
 		injected := drainBackground(false) + drainQueuedPrompts() + messageCount
-		if (isMain || e.config.AgentEventSource != nil) && turn > 0 && injected == 0 && agentEvents != nil {
+		if parkAfterTools && injected == 0 && agentEvents != nil {
 			_, live, questions := agentEvents.ParentEvents(parentScope)
-			if live && !questions {
-				if e.config.OnStatus != nil {
+			if live {
+				// Re-drain even if a question arrived after the first drain.
+				if !questions && e.config.OnStatus != nil {
 					e.config.OnStatus("Waiting for child question or completion")
 				}
 				if _, err := waitForAgentEvent(); err != nil {
@@ -651,6 +655,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 				}
 			}
 		}
+		parkAfterTools = false
 		if isMain && cfg.Model == "" {
 			messages = e.refreshMainModel(messages)
 		}
@@ -1016,10 +1021,10 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 			issuedTool = true
 		}
 		if message.StopReason != sdk.StopReasonToolUse || len(toolUses) == 0 {
-			// A Bash result already ready during this reply is saved to history.
-			// Only a completion received while waiting should wake an idle reply.
+			// A successful Bash completion during a reply may stay in history.
+			// Always deliver failures so the model can recover.
 			mode := e.config.Permissions.Mode()
-			skipBashWake := mode == permission.ModeBot || mode == permission.ModeBypass || mode == permission.ModeUltra
+			skipSuccessfulBash := mode == permission.ModeBot || mode == permission.ModeBypass || mode == permission.ModeUltra
 			messageCount := 0
 			if turnLimit <= 0 || turn+1 < turnLimit {
 				var messageErr error
@@ -1028,7 +1033,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 					return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: messageErr.Error(), NoRetry: true}, Messages: messages}
 				}
 			}
-			injected := drainBackground(skipBashWake) + drainQueuedPrompts() + messageCount
+			injected := drainBackground(skipSuccessfulBash) + drainQueuedPrompts() + messageCount
 			if injected > 0 {
 				if turnLimit > 0 && turn+1 >= turnLimit {
 					return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Error: fmt.Sprintf("max turns reached: %d; queued/background messages saved but not processed", turnLimit)}, Messages: messages}
@@ -1062,6 +1067,7 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 			return RunResult{AgentResult: agent.AgentResult{AgentID: cfg.ID, Output: finalText}, Messages: messages}
 		}
 
+		parkAfterTools = !forceCompress
 		results := make([]cpanthropic.ToolResult, 0, len(toolUses))
 		for _, use := range toolUses {
 			if err := ctx.Err(); err != nil {
@@ -1246,6 +1252,10 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 				childEnv := toolEnv
 				childEnv.OutputManaged = true
 				child := executor.Execute(batchCtx, ToolCall{Name: name, Input: childInput}, childEnv)
+				// Bash runs serially. PTC itself can succeed after a failed command.
+				if name == tool.BashToolName && child.IsError {
+					parkAfterTools = false
+				}
 				if child.Content == nil {
 					return tool.ErrorResult("tool produced no result"), nil
 				}
@@ -1275,6 +1285,9 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 					result := background.schedule(ctx, script, tool.BashToolName, child.MessageID, params.RunInBackground, func(runCtx context.Context, onStart func()) ToolResult {
 						return executor.Execute(runCtx, ToolCall{Name: tool.BashToolName, Input: input}, ToolEnv{UseContext: &child, OnInvokeStart: onStart, OutputManaged: true})
 					})
+					if result.IsError || result.Background {
+						parkAfterTools = false
+					}
 					if !result.Background && e.config.OnToolDone != nil {
 						e.config.OnToolDone(tool.BashToolName, result.Content.Text, result.IsError, child.MessageID)
 					}
@@ -1318,6 +1331,9 @@ func (e *Engine) runMessagesLoop(ctx context.Context, runReq RunRequest, life *l
 			apiResult := toolResultToAPI(use.ID, toolResult)
 			text := apiResult.Text
 			isError := apiResult.IsError
+			if isError || toolResult.Background {
+				parkAfterTools = false
+			}
 			if !toolResult.Background {
 				life.toolDone(use.Name, text, isError, use.ID)
 			}

@@ -39,8 +39,7 @@ func (bt *batchTool) invokePTC(ctx context.Context, uctx *UseContext, input json
 		return ErrorResult("PTC child dispatcher is unavailable"), nil
 	}
 	var request struct {
-		Code        string `json:"code"`
-		Description string `json:"description,omitempty"` // Accept older clients without requesting a title.
+		Code string `json:"code"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.DisallowUnknownFields()
@@ -131,7 +130,7 @@ func (bt *batchTool) invokePTC(ctx context.Context, uctx *UseContext, input json
 			if err != nil {
 				return fail("INVALID_INPUT: " + err.Error())
 			}
-			if err := validateBatchChild(runCtx, child, payload); err != nil {
+			if err := bt.validateBatchChild(runCtx, child, payload); err != nil {
 				return fail("INVALID_INPUT: " + err.Error())
 			}
 			pending = append(pending, ptcCall{

@@ -115,13 +115,11 @@ At each safe model boundary, SolCode estimates the composed input request,
 including messages, system instructions and tool schemas. Its local adaptation
 of the reference strategy uses the following default pressure bands and gates:
 
-- Below 45%: no budget reminder.
-- From 45% to below 75%: wait for both 50,000 tokens of growth and 15 model
-  iterations since the baseline or last reminder.
-- From 75% to below 95%: issue an initial pressure reminder when useful history
+- Below 85%, SolCode skips budget reminders even after sustained growth.
+- From 85% to below 95%, issue an initial pressure reminder when useful history
   is available. Later reminders require a five-iteration cooldown and at least
   `min(20,000, 45% of the context limit)` new tokens.
-- At 95% and above: allow emergency escalation past the normal cooldown, growth
+- At 95% and above, allow emergency escalation past the normal cooldown, growth
   and minimum-benefit gates. Repeated emergency reminders still require the
   five-iteration cooldown and positive growth.
 
@@ -142,14 +140,16 @@ metadata. Lists are bounded to eight entries each, with full range counts; use
 protection rules. The working AI can choose completed work and write its own
 summary through `compress`.
 
-Settings can override the local policy in `context_nudge` (zero or omitted
-fields use defaults):
+The default mandatory compression check also starts at 85% and takes precedence
+over an ordinary reminder. To enable earlier growth reminders, set `min_pressure`
+below `max_pressure`. This band requires both `growth_tokens` new tokens and
+`iteration_threshold` model iterations. Zero or omitted fields use the defaults below.
 
 ```json
 {
   "context_nudge": {
-    "min_pressure": 0.45,
-    "max_pressure": 0.75,
+    "min_pressure": 0.85,
+    "max_pressure": 0.85,
     "emergency_pressure": 0.95,
     "frequency": 5,
     "iteration_threshold": 15,

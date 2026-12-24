@@ -79,7 +79,7 @@ func TestReminderCompressesWithoutStatusRoundTrip(t *testing.T) {
 			return nil, nil
 		}
 	}}
-	eng := NewEngine(Config{Client: client, Tools: reg, ModelName: "chat", SystemPrompt: "stable system", Permissions: permission.NewService(permission.ModeBypass), MaxTurns: 3, MaxContextTokens: base * 5 / 4})
+	eng := NewEngine(Config{Client: client, Tools: reg, ModelName: "chat", SystemPrompt: "stable system", Permissions: permission.NewService(permission.ModeBypass), MaxTurns: 3, MaxContextTokens: base * 10 / 9, CompactionTriggerPercent: 99})
 	result := eng.RunWithHistory(t.Context(), RunRequest{AgentConfig: agent.AgentConfig{ID: "main", WorkDir: t.TempDir(), Prompt: "CURRENT request"}, Messages: history, Checkpoint: func(cp agent.Checkpoint) error { saved = cp.Snapshot; return nil }})
 	if result.AgentResult.Error != "" {
 		t.Fatal(result.AgentResult.Error)
@@ -102,14 +102,14 @@ func TestReminderCountsSystemAndToolsAndCannotOverflowRequest(t *testing.T) {
 	builder := ContextBuilder{SystemPrompt: strings.Repeat("policy ", 20_000)}
 	req := BuildRequest{Messages: messages}
 	total := builder.EstimateContextTokens(req)
-	budget := total * 5 / 4
+	budget := total * 100 / 85
 	state := contextcompression.New()
 	e := NewEngine(Config{MaxContextTokens: budget, ContextNudge: contextcompression.NudgeConfig{MinBenefitTokens: 1}})
 	out, err := e.appendContextNudge(state, messages, builder, req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if int64(contextcompression.Tokens(messages)) >= budget*3/4 {
+	if int64(contextcompression.Tokens(messages)) >= budget*85/100 {
 		t.Fatal("fixture relies on message-only pressure")
 	}
 	if len(out) != len(messages)+1 {

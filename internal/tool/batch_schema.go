@@ -8,13 +8,39 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 )
 
+// Use the same inputs for the model and the validator. PTC scripts omit
+// activity titles and per-file change descriptions.
+func (bt *batchTool) childInputSchema(child Tool) map[string]any {
+	schema := child.InputSchema()
+	if !bt.ptcEnabled {
+		return schema
+	}
+	props, _ := schema["properties"].(map[string]any)
+	switch child.Name() {
+	case BashToolName:
+		delete(props, "description")
+	case EditToolName, WriteToolName:
+		delete(props, "desc")
+	case MultiEditToolName, MultiWriteToolName:
+		for _, key := range []string{"edits", "files"} {
+			list, _ := props[key].(map[string]any)
+			item, _ := list["items"].(map[string]any)
+			if fields, ok := item["properties"].(map[string]any); ok {
+				delete(fields, "desc")
+				item["additionalProperties"] = false
+			}
+		}
+	}
+	return schema
+}
+
 // The wrapped tools are hidden on the wire, so their actual schemas must live
 // here rather than forcing the model to guess argument names from examples.
-func batchOperationSchema() map[string]any {
+func (bt *batchTool) batchOperationSchema() map[string]any {
 	tools := []Tool{NewViewTool(), NewGrepTool(), NewGlobTool(), NewLsTool(), NewEditTool(), NewMultiEditTool(), NewWriteTool(), NewMultiWriteTool(), NewBashTool(), NewLSPTool(nil)}
 	variants := make([]any, 0, len(tools))
 	for _, child := range tools {
-		inputSchema := child.InputSchema()
+		inputSchema := bt.childInputSchema(child)
 		inputSchema["additionalProperties"] = false
 		variants = append(variants, map[string]any{
 			"type": "object", "additionalProperties": false,
@@ -29,11 +55,11 @@ func batchOperationSchema() map[string]any {
 	return map[string]any{"anyOf": variants}
 }
 
-func validateBatchChild(ctx context.Context, child Tool, input json.RawMessage) error {
+func (bt *batchTool) validateBatchChild(ctx context.Context, child Tool, input json.RawMessage) error {
 	if child == nil {
 		return fmt.Errorf("tool unavailable")
 	}
-	data, err := json.Marshal(child.InputSchema())
+	data, err := json.Marshal(bt.childInputSchema(child))
 	if err != nil {
 		return err
 	}

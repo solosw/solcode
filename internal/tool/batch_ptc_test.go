@@ -25,6 +25,38 @@ func TestBatchPTCSwitchSchema(t *testing.T) {
 	}
 }
 
+func TestPTCOmitsDescriptions(t *testing.T) {
+	ptc := NewBatchToolWithPTC(DefaultBatchLimits, true)
+	for _, field := range []string{`"desc":`, `"description":{"type"`, "Chinese characters", "user’s language"} {
+		if strings.Contains(ptc.Description(), field) {
+			t.Fatalf("unexpected PTC hint %s", field)
+		}
+	}
+	registry := NewRegistry()
+	registry.Register(NewBashTool(), NewEditTool(), NewWriteTool(), NewMultiEditTool(), NewMultiWriteTool())
+	uctx := &UseContext{BatchLookup: registry.Find, BatchDispatch: func(context.Context, string, json.RawMessage) (*ContentBlock, error) {
+		t.Error("invalid PTC input was dispatched")
+		return nil, nil
+	}}
+	result, err := ptc.Invoke(t.Context(), uctx, json.RawMessage(`{"description":"查找文件","code":"console.log(1)"}`))
+	if err != nil || !result.IsError || !strings.Contains(result.Text, "unknown field") {
+		t.Fatalf("unexpected PTC envelope result: %+v %v", result, err)
+	}
+	for _, call := range []string{
+		`Bash({command:'pwd',description:'查看目录'})`,
+		`Edit({path:'x',old_string:'a',new_string:'b',desc:'修改'})`,
+		`Write({path:'x',content:'b',desc:'写入'})`,
+		`MultiEdit({edits:[{path:'x',old_string:'a',new_string:'b',desc:'修改'}]})`,
+		`MultiWrite({files:[{path:'x',content:'b',desc:'写入'}]})`,
+	} {
+		input, _ := json.Marshal(map[string]string{"code": "console.log(await tools." + call + ")"})
+		result, err := ptc.Invoke(t.Context(), uctx, input)
+		if err != nil || result.IsError || !strings.Contains(result.Text, "INVALID_INPUT") {
+			t.Fatalf("%s: %+v %v", call, result, err)
+		}
+	}
+}
+
 func TestPlanModeBatchClassification(t *testing.T) {
 	batch := NewBatchTool()
 	for _, tc := range []struct {
@@ -70,7 +102,7 @@ func TestBatchPTCProgramFlow(t *testing.T) {
 			return Result("found file.go"), nil
 		},
 	}
-	input, _ := json.Marshal(map[string]string{"description": "查找文件", "code": `const a = await tools.Grep({pattern:"find"}); if(a.ok) console.log(a.content.toUpperCase());`})
+	input, _ := json.Marshal(map[string]string{"code": `const a = await tools.Grep({pattern:"find"}); if(a.ok) console.log(a.content.toUpperCase());`})
 	result, err := ptc.Invoke(context.Background(), uctx, input)
 	if err != nil || result == nil || result.IsError {
 		t.Fatalf("PTC failed: %v / %+v", err, result)

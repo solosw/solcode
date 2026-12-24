@@ -129,13 +129,17 @@ func TestBashActivityTitles(t *testing.T) {
 		{"Bash", "two", `{"command":"echo two","description":"运行测试"}`, "运行测试"},
 		{"Bash", "old", `{"command":"echo old"}`, "Bash"},
 		{"BatchTool", "batch", `{"operations":[{"tool":"Bash","input":{"command":"pwd","description":"确认目录"}},{"tool":"Bash","input":{"command":"ls","description":"列出文件"}}]}`, "确认目录 · 列出文件"},
-		{"BatchTool", "ptc", `{"code":"await tools.Bash({command:'pwd'})","description":"查看目录"}`, "查看目录"},
+		{"BatchTool", "ptc", `{"code":"await tools.Bash({command:'pwd'})","description":"查看目录"}`, "BatchTool"},
 	}
 	for _, tc := range cases {
 		input := json.RawMessage(tc.input)
 		client.server.emitToolStart(sess, tc.name, input, tc.id)
 		history := sessionHistoryUpdates(&session.Session{Messages: []sdk.MessageParam{sdk.NewAssistantMessage(sdk.NewToolUseBlock(tc.id, input, tc.name))}})
-		if len(history) != 1 || history[0].Title != tc.title || string(history[0].RawInput) != tc.input {
+		wantInput := tc.input
+		if tc.id == "ptc" {
+			wantInput = `{"code":"await tools.Bash({command:'pwd'})"}`
+		}
+		if len(history) != 1 || history[0].Title != tc.title || string(history[0].RawInput) != wantInput {
 			t.Fatalf("%s replay %+v", tc.id, history)
 		}
 	}
@@ -160,6 +164,9 @@ func TestBashActivityTitles(t *testing.T) {
 				continue
 			}
 			count++
+			if tc.id == "ptc" && u.SessionUpdate == "tool_call" && string(u.RawInput) != `{"code":"await tools.Bash({command:'pwd'})"}` {
+				t.Fatalf("unexpected PTC input %s", u.RawInput)
+			}
 			if u.Title != tc.title || u.Kind != toolKind(tc.name) {
 				t.Fatalf("%s got %+v", tc.id, u)
 			}
