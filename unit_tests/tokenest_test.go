@@ -93,6 +93,33 @@ func TestTokenEstimatorRepeatedCountsRemainExact(t *testing.T) {
 	}
 }
 
+func TestTokenEstimatorGrowingTranscript(t *testing.T) {
+	codec, err := tokenizer.Get(tokenizer.Cl100kBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := " \n" + strings.Repeat("fn(x) { return x + 1 } // 测试\r\n", 300)
+	for _, suffix := range []string{"!\n\nuser: hi", " \t\r\n\n\t中\nA", "\n\u2003\n123", "\n\n!!\r\nassistant: done", "\n" + strings.Repeat("中文", 1500)} {
+		text += strings.Repeat("a?! \t\n", 1400) + suffix + "  \n"
+		want, err := codec.Count(strings.TrimSpace(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := tokenest.Text(text); got != want {
+			t.Fatalf("%d bytes: got %d tokens, want %d", len(text), got, want)
+		}
+	}
+}
+
+func BenchmarkTokenEstimatorGrowingTranscript(b *testing.B) {
+	prefix := strings.Repeat("user: 请检查内存分配及 context budget.\nassistant: done\n", 6000)
+	tokenest.Text(prefix)
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		tokenest.Text(prefix + fmt.Sprintf("user: step %d", i))
+	}
+}
+
 func BenchmarkTokenEstimatorRepeatedText(b *testing.B) {
 	text := strings.Repeat("请检查内存分配及 context budget. ", 100)
 	tokenest.Text(text)

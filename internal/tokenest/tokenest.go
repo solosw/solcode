@@ -34,6 +34,7 @@ var (
 	textCodecErr  error
 	textCountsMu  sync.Mutex
 	textCounts    = make(map[[sha256.Size]byte]int)
+	prevCounts    map[[sha256.Size]byte]int
 )
 
 func getTextCodec() (tokenizer.Codec, error) {
@@ -55,6 +56,34 @@ func Text(text string) int {
 	if err != nil || codec == nil {
 		return fallbackTextTokens(text)
 	}
+	// Reuse unchanged prefixes as the transcript grows. cl100k can attach
+	// newlines to punctuation or whitespace, but a letter or digit after LF
+	// always starts a new piece. Trim only the entire input above.
+	const chunkSize = 8 << 10
+	total := 0
+	for rest := text; rest != ""; {
+		end := len(rest)
+		for i := chunkSize; i < len(rest); i++ {
+			if rest[i-1] != '\n' {
+				continue
+			}
+			c := rest[i]
+			if 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' {
+				end = i
+				break
+			}
+		}
+		n, err := countChunk(codec, rest[:end])
+		if err != nil || n < 0 {
+			return fallbackTextTokens(text)
+		}
+		total += n
+		rest = rest[end:]
+	}
+	return total
+}
+
+func countChunk(codec tokenizer.Codec, text string) (int, error) {
 	// Repeated system/tool descriptions are expensive to tokenize. Store only
 	// fixed-size digests and counts so the cache cannot retain prompt bodies.
 	hasher := sha256.New()
@@ -68,21 +97,28 @@ func Text(text string) int {
 	hasher.Sum(key[:0])
 	textCountsMu.Lock()
 	n, cached := textCounts[key]
-	textCountsMu.Unlock()
 	if cached {
-		return n
+		textCountsMu.Unlock()
+		return n, nil
 	}
-	n, err = codec.Count(text)
-	if err != nil || n < 0 {
-		return fallbackTextTokens(text)
+	n, cached = prevCounts[key]
+	textCountsMu.Unlock()
+	if !cached {
+		var err error
+		n, err = codec.Count(text)
+		if err != nil || n < 0 {
+			return n, err
+		}
 	}
 	textCountsMu.Lock()
+	// Promote hits from the previous generation so a rotation doesn't force
+	// a full recount of the transcript and every tool definition.
 	if len(textCounts) >= 256 {
-		clear(textCounts)
+		prevCounts, textCounts = textCounts, make(map[[sha256.Size]byte]int)
 	}
 	textCounts[key] = n
 	textCountsMu.Unlock()
-	return n
+	return n, nil
 }
 
 // CodecName reports which text tokenizer is active, or "fallback" when the
