@@ -51,8 +51,16 @@ the release and are also embedded.
   errors during live-service preparation still fail immediately.
 - Telemetry is disabled. Runtime resolution never downloads anything and has no
   PATH fallback. Missing payloads, unsupported platforms or startup failures
-  leave Grep/View/LSP and the existing projectindex fallback usable. The existing
-  changegraph edit history is retained.
+  leave Grep/View/LSP and the existing projectindex fallback usable.
+
+## Edit history
+
+CodeGraph owns symbol and call graph queries. Its index follows the current
+working tree asynchronously, so it cannot reliably identify both versions of
+an edit. With `knowledge_graph.enabled` enabled, ChangeGraph records described
+edits in `knowledge.db` with the file path, language when known, changed lines,
+work session, tool and time. Recording an edit does not parse the source or
+wait for the index. Older events retain their stored symbol details.
 
 ## Agent queries
 

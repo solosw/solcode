@@ -54,6 +54,20 @@ INSERT INTO change_event_symbols(event_id, symbol_id) VALUES(1, 1);
 	if len(events) != 1 || len(events[0].Symbols) != 1 || events[0].Symbols[0].ChangeKind != SymbolModified {
 		t.Fatalf("migrated events = %#v", events)
 	}
+	if err := store.RecordFileChange(t.Context(), FileChange{
+		SessionID: "main", ToolName: "Edit", Path: "legacy.go", Description: "new edit",
+		Before: "func legacy() {}", After: "func renamed() {}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	events, err = store.Recent(t.Context(), "main", 2)
+	if err != nil || len(events) != 2 || len(events[0].Symbols) != 0 || len(events[1].Symbols) != 1 {
+		t.Fatalf("mixed history = %#v, %v", events, err)
+	}
+	text, err := store.BuildContext(t.Context(), "main", 4000)
+	if err != nil || !strings.Contains(text, "modified function legacy") || !strings.Contains(text, "new edit") {
+		t.Fatalf("mixed context = %q, %v", text, err)
+	}
 }
 
 func TestStoreRecordsTimestampedChanges(t *testing.T) {
@@ -66,7 +80,6 @@ func TestStoreRecordsTimestampedChanges(t *testing.T) {
 	if err := store.Record(context.Background(), Change{
 		SessionID: "main", ToolName: "Edit", Path: "internal/app/app.go",
 		Description: "record changes", OccurredAt: occurredAt,
-		Symbols: []Symbol{{Kind: "function", Name: "Run", StartLine: 10, EndLine: 25}},
 	}); err != nil {
 		t.Fatalf("Record() = %v", err)
 	}
@@ -146,18 +159,16 @@ func TestBuildRelevantContextPrioritizesPromptMatchedCrossSessionChange(t *testi
 	for _, change := range []Change{
 		{
 			SessionID: "main", ToolName: "Edit", Path: "ui.go", Description: "adjust color", OccurredAt: time.Date(2026, 3, 20, 12, 2, 0, 0, time.UTC),
-			Symbols: []Symbol{{Kind: "function", Name: "renderTheme", ChangeKind: SymbolModified}},
 		},
 		{
 			SessionID: "review", ToolName: "Edit", Path: "auth.go", Description: "fix token validation", OccurredAt: time.Date(2026, 3, 20, 12, 1, 0, 0, time.UTC),
-			Symbols: []Symbol{{Kind: "function", Name: "validateToken", ChangeKind: SymbolModified}},
 		},
 	} {
 		if err := store.Record(context.Background(), change); err != nil {
 			t.Fatalf("Record(%q) = %v", change.Description, err)
 		}
 	}
-	contextText, err := store.BuildRelevantContext(context.Background(), "main", "please update validateToken authentication", 4_000, true)
+	contextText, err := store.BuildRelevantContext(context.Background(), "main", "please update token validation", 4_000, true)
 	if err != nil {
 		t.Fatalf("BuildRelevantContext() = %v", err)
 	}
@@ -171,7 +182,7 @@ func TestBuildRelevantContextPrioritizesPromptMatchedCrossSessionChange(t *testi
 	}
 
 	// Opting out of cross-session memory must not surface other sessions' work.
-	isolated, err := store.BuildRelevantContext(context.Background(), "main", "please update validateToken authentication", 4_000, false)
+	isolated, err := store.BuildRelevantContext(context.Background(), "main", "please update token validation", 4_000, false)
 	if err != nil {
 		t.Fatalf("BuildRelevantContext(allowCrossSession=false) = %v", err)
 	}
@@ -204,90 +215,44 @@ func TestBuildContextHonorsCharacterBudget(t *testing.T) {
 	}
 }
 
-func TestRecordFileChangeClassifiesAddedModifiedAndDeletedSymbols(t *testing.T) {
+func TestRecordFileChangeBuildsFileContext(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "knowledge.db"))
 	if err != nil {
-		t.Fatalf("Open() = %v", err)
+		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	defer store.Close()
 
-	before := `package demo
-
-func keep() string { return "old" }
-func remove() {}
-`
-	after := `package demo
-
-func keep() string { return "new" }
-func added() {}
-`
-	if err := store.RecordFileChange(context.Background(), FileChange{
-		SessionID: "main", ToolName: "Edit", Path: "demo.go", Description: "refactor functions", Before: before, After: after,
-	}); err != nil {
-		t.Fatalf("RecordFileChange() = %v", err)
-	}
-	events, err := store.Recent(context.Background(), "main", 1)
-	if err != nil {
-		t.Fatalf("Recent() = %v", err)
-	}
-	if len(events) != 1 {
-		t.Fatalf("events = %#v", events)
-	}
-	changes := map[string]SymbolChangeKind{}
-	for _, symbol := range events[0].Symbols {
-		changes[symbol.Name] = symbol.ChangeKind
-	}
-	for name, want := range map[string]SymbolChangeKind{
-		"keep":   SymbolModified,
-		"added":  SymbolAdded,
-		"remove": SymbolDeleted,
+	padding := strings.Repeat("// unchanged\n", 12000)
+	for _, tc := range []struct {
+		path, language, before, after, lines string
+	}{
+		{"demo.go", "go", padding + "func old() {}\n", padding + "func added() {}\n", "12001"},
+		{"ui.TSX", "typescript", "", "one\ntwo", "1-2"},
+		{"notes.md", "markdown", "a\n旧内容\n3\n4\n", "a\n4\n", "2-3"},
+		{"example.py", "python", "a\nb\nc", "新\nb\n改", "1,3"},
+		{"unknown.xyz", "", "old", "new", "1"},
 	} {
-		if got := changes[name]; got != want {
-			t.Fatalf("symbol %q change = %q, want %q; symbols = %#v", name, got, want, events[0].Symbols)
-		}
-	}
-
-	contextText, err := store.BuildContext(context.Background(), "main", 4_000)
-	if err != nil {
-		t.Fatalf("BuildContext() = %v", err)
-	}
-	for _, want := range []string{"modified function keep", "added function added", "deleted function remove"} {
-		if !strings.Contains(contextText, want) {
-			t.Fatalf("BuildContext() = %q, missing %q", contextText, want)
-		}
-	}
-}
-
-func TestRecordFileChangeBuildsSymbolContext(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "knowledge.db"))
-	if err != nil {
-		t.Fatalf("Open() = %v", err)
-	}
-	defer func() { _ = store.Close() }()
-
-	before := "package demo\n\nfunc greet() string { return \"old\" }\n"
-	after := "package demo\n\nfunc greet() string { return \"new\" }\n"
-	if err := store.RecordFileChange(context.Background(), FileChange{
-		SessionID: "main", ToolName: "Edit", Path: "demo.go", Description: "update greeting", Before: before, After: after,
-	}); err != nil {
-		t.Fatalf("RecordFileChange() = %v", err)
-	}
-
-	events, err := store.Recent(context.Background(), "main", 1)
-	if err != nil {
-		t.Fatalf("Recent() = %v", err)
-	}
-	if len(events) != 1 || events[0].Language != "go" || events[0].ChangedLines == "" {
-		t.Fatalf("event metadata = %#v", events)
-	}
-	contextText, err := store.BuildContext(context.Background(), "main", 4_000)
-	if err != nil {
-		t.Fatalf("BuildContext() = %v", err)
-	}
-	for _, want := range []string{"demo.go", "update greeting", "function greet", "Edit", "go", "lines "} {
-		if !strings.Contains(contextText, want) {
-			t.Fatalf("BuildContext() = %q, missing %q", contextText, want)
-		}
+		t.Run(tc.path, func(t *testing.T) {
+			if err := store.RecordFileChange(t.Context(), FileChange{
+				SessionID: tc.path, ToolName: "Edit", Path: tc.path, Description: "update example",
+				Before: tc.before, After: tc.after,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			events, err := store.Recent(t.Context(), tc.path, 1)
+			if err != nil || len(events) != 1 || events[0].Language != tc.language || events[0].ChangedLines != tc.lines || len(events[0].Symbols) != 0 {
+				t.Fatalf("event = %#v, %v", events, err)
+			}
+			text, err := store.BuildRelevantContext(t.Context(), tc.path, "", 4000, false)
+			if err != nil || strings.Contains(text, "symbols:") {
+				t.Fatalf("file context = %q, %v", text, err)
+			}
+			for _, want := range []string{tc.path, "update example", "Edit", "lines " + tc.lines} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("context = %q, missing %q", text, want)
+				}
+			}
+		})
 	}
 }
 

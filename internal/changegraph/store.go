@@ -1,4 +1,4 @@
-// Package changegraph persists described file changes and their affected symbols.
+// Package changegraph persists described file edits and reads their history.
 package changegraph
 
 import (
@@ -34,9 +34,9 @@ type Change struct {
 	Description  string
 	ChangedLines string
 	OccurredAt   time.Time
-	Symbols      []Symbol
 }
 
+// Symbol describes entries saved by older versions of the edit history.
 type Symbol struct {
 	Kind       string
 	Name       string
@@ -196,37 +196,8 @@ ON CONFLICT(path) DO UPDATE SET language=COALESCE(NULLIF(excluded.language, ''),
 	if err = tx.QueryRowContext(ctx, `SELECT id FROM graph_files WHERE path=?`, change.Path).Scan(&fileID); err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO change_events(session_id, tool_name, file_id, description, changed_lines, occurred_at) VALUES(?, ?, ?, ?, ?, ?)`, change.SessionID, change.ToolName, fileID, change.Description, change.ChangedLines, at)
-	if err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO change_events(session_id, tool_name, file_id, description, changed_lines, occurred_at) VALUES(?, ?, ?, ?, ?, ?)`, change.SessionID, change.ToolName, fileID, change.Description, change.ChangedLines, at); err != nil {
 		return err
-	}
-	eventID, err := res.LastInsertId()
-	if err != nil {
-		return err
-	}
-	for _, symbol := range change.Symbols {
-		if strings.TrimSpace(symbol.Name) == "" {
-			continue
-		}
-		changeKind := normalizeSymbolChangeKind(symbol.ChangeKind)
-		key := fmt.Sprintf("%s:%s:%s", change.Path, symbol.Kind, symbol.FullName)
-		if symbol.FullName == "" {
-			key = fmt.Sprintf("%s:%s:%s", change.Path, symbol.Kind, symbol.Name)
-		}
-		active := changeKind != SymbolDeleted
-		if _, err = tx.ExecContext(ctx, `INSERT INTO graph_symbols(file_id, symbol_key, kind, name, full_name, start_line, end_line, active, first_seen_at, last_seen_at)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(symbol_key) DO UPDATE SET active=excluded.active, start_line=excluded.start_line, end_line=excluded.end_line, last_seen_at=excluded.last_seen_at`, fileID, key, symbol.Kind, symbol.Name, symbol.FullName, symbol.StartLine, symbol.EndLine, active, at, at); err != nil {
-			return err
-		}
-		var symbolID int64
-		if err = tx.QueryRowContext(ctx, `SELECT id FROM graph_symbols WHERE symbol_key=?`, key).Scan(&symbolID); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO change_event_symbols(event_id, symbol_id, change_kind) VALUES(?, ?, ?)
-ON CONFLICT(event_id, symbol_id) DO UPDATE SET change_kind=excluded.change_kind`, eventID, symbolID, changeKind); err != nil {
-			return err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err

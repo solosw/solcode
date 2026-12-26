@@ -11,7 +11,6 @@ require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/hybridgroup/yzma v1.28.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
-	github.com/odvcencio/gotreesitter v0.22.5
 	github.com/pelletier/go-toml/v2 v2.2.4
 	github.com/proiceremo/websearch v0.0.2
 	github.com/robfig/cron/v3 v3.0.1
