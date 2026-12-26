@@ -953,7 +953,7 @@ Users configure hooks. Hook-created schedules are hidden from the model's Event 
 {"emit":{"name":"review","cron":"@once 1m","check":"scripts/report.sh","prompt":"Review the report"}}
 ```
 
-The main ACP session's `Event` tool accepts these requests.
+When available in the main ACP session, `Event` schedules, lists and cancels events without a confirmation prompt. This includes schedules that run a project `check` script. Plan mode allows only `list`. Tools called after a wake still follow their own permission rules.
 
 ```jsonl
 {"action":"schedule","name":"review","cron":"@once 1m","prompt":"Review the last test result"}

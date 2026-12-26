@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -42,6 +44,41 @@ func TestEventToolScheduleListCancel(t *testing.T) {
 		if b, err := event.Invoke(ctx, &tool.UseContext{}, json.RawMessage(bad)); err != nil || !b.IsError {
 			t.Errorf("accepted %s: %+v %v", bad, b, err)
 		}
+	}
+}
+
+func TestEventToolDoesNotRequestApproval(t *testing.T) {
+	for _, mode := range []permission.Mode{permission.ModeConfirm, permission.ModeAcceptEdits} {
+		t.Run(string(mode), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "check.sh"), []byte("exit 0\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s := trigger.NewScheduler(dir, func(_, _, _ string) error { return nil })
+			defer s.Close()
+			ctx := trigger.WithScheduler(t.Context(), s)
+			registry := tool.NewRegistry()
+			registry.Register(tool.NewEventTool())
+			permissions := permission.NewService(mode)
+			permissions.SetAskFunc(func(name, description string) bool {
+				t.Errorf("unexpected approval request for %s: %s", name, description)
+				return false
+			})
+			exec := engine.NewToolExecutorWithPermissions(registry, nil, permissions)
+			env := engine.ToolEnv{UseContext: &tool.UseContext{AgentRole: "main", WorkDir: dir}}
+			for _, input := range []string{
+				`{"action":"schedule","name":"alarm","prompt":"ready","cron":"@once 1h"}`,
+				`{"action":"schedule","name":"watch","cron":"@until 1h","check":"check.sh"}`,
+			} {
+				result := exec.Execute(ctx, engine.ToolCall{Name: tool.EventToolName, Input: json.RawMessage(input)}, env)
+				if result.IsError {
+					t.Errorf("%s: %s", input, result.Content.Text)
+				}
+			}
+			if pending, err := trigger.List(ctx); err != nil || len(pending) != 2 {
+				t.Fatalf("pending = %+v, err = %v", pending, err)
+			}
+		})
 	}
 }
 

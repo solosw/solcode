@@ -39,10 +39,6 @@ func (*eventTool) IsReadOnly(input json.RawMessage) bool {
 	var p eventParams
 	return json.Unmarshal(input, &p) == nil && p.Action == "list"
 }
-func (*eventTool) IsDestructive(input json.RawMessage) bool {
-	var p eventParams
-	return json.Unmarshal(input, &p) == nil && p.Action == "schedule" && (p.Cron != "" || p.Check != "")
-}
 func parseEventParams(input json.RawMessage) (eventParams, error) {
 	var p eventParams
 	if !json.Valid(input) {
